@@ -971,6 +971,12 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     case 20: return mmvq_pair<IQ4NLTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
     case 14: return mmvq_pair<Q6KTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
     case kNativeQ6KRows:
+        // XeMaya (b60-decode): the 16-lane layout as two launches where it applies (it has no pair form yet)
+        if (b60_q6_k_rows_mmvq(w1, x_q8_1, y1, n_in, n_out, ncols, stream)) {
+            if (!b60_q6_k_rows_mmvq(w2, x_q8_1, y2, n_in, n_out, ncols, stream))   // same shape: cannot differ
+                throw std::logic_error("b60_q6_k_rows_mmvq took the first matrix of a pair but not the second");
+            return true;
+        }
         return native_q6_k_rows_ok(n_in) && mmvq_pair<Q6KRowTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
     case kNativeQ8Rows:
         return native_q8_0_rows_ok(n_in) && mmvq_pair<Q80RowTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
@@ -993,6 +999,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     case 14: native_q6_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case kNativeQ6KRows:
         if (!native_q6_k_rows_ok(n_in)) throw std::invalid_argument("Q6_K rows need an even number of blocks per row");
+        if (b60_q6_k_rows_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) break;   // XeMaya (b60-decode)
         mmvq<Q6KRowTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         break;
     case kNativeQ8Rows:

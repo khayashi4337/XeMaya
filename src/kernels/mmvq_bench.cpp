@@ -45,11 +45,15 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> hw(wbytes);
         for (size_t i = 0; i < wbytes; i += 4) { const uint32_t r = rng(); std::memcpy(&hw[i], &r, std::min<size_t>(4, wbytes - i)); }
         // finite, small FP16 scales (d, dmin / d at the block's start or end): 0x2c00 = 0.0625
-        for (size_t b = 0; b < blocks; ++b) {
-            uint8_t* blk = &hw[b * bpb];
-            const uint16_t h = 0x2c00;
-            if (sh.type == 4) { std::memcpy(blk, &h, 2); std::memcpy(blk + 2, &h, 2); }
-            else std::memcpy(blk + 208, &h, 2);
+        const uint16_t h = 0x2c00;
+        if (sh.type == 4) {
+            for (size_t b = 0; b < blocks; ++b) { uint8_t* blk = &hw[b * bpb]; std::memcpy(blk, &h, 2); std::memcpy(blk + 2, &h, 2); }
+        } else {
+            // Q6_K in the engine's split row order (kNativeQ6KRows, the order the model's Q6_K matrices are kept in):
+            // a row's ql, qh and scales arrays, then its blocks' d values (2 bytes each)
+            const size_t blocks_per_row = (size_t) sh.n_in / 256, row_bytes = blocks_per_row * bpb;
+            for (int row = 0; row < sh.n_out; ++row)
+                for (size_t b = 0; b < blocks_per_row; ++b) std::memcpy(&hw[row * row_bytes + blocks_per_row * 208 + b * 2], &h, 2);
         }
         // copies of the weights, read in turn, so that together they exceed the GPU's last-level cache a few times
         // over: one small matrix read again and again would come from the cache, not from memory
@@ -73,7 +77,7 @@ int main(int argc, char** argv) {
         auto native = [&] {   // the CUDA-layout kernels: native_q4_k_mmvq with the B60 kernel switched off
             k::b60_mmvq_set_enabled(false);
             if (sh.type == 4) k::native_q4_k_mmvq(w, xq, y, sh.n_in, sh.n_out, ncols, s);
-            else k::native_q6_k_mmvq(w, xq, y, sh.n_in, sh.n_out, ncols, s);
+            else k::native_mmvq(k::kNativeQ6KRows, w, xq, y, sh.n_in, sh.n_out, ncols, s);
         };
         auto run_on_next_copy = [&] {
             w = weight_copy[next_copy];
@@ -83,6 +87,7 @@ int main(int argc, char** argv) {
             if (own) {
                 k::b60_mmvq_set_enabled(true);
                 if (sh.type == 4 && k::b60_q4_k_mmvq(w, xq, y, sh.n_in, sh.n_out, ncols, s)) return;
+                if (sh.type == 6 && k::b60_q6_k_rows_mmvq(w, xq, y, sh.n_in, sh.n_out, ncols, s)) return;
             }
             native();
         };
