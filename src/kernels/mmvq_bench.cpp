@@ -56,6 +56,13 @@ struct Shape {
 int main(int argc, char** argv) {
     sycl::queue& queue = strata::core::Runtime::get().compute();
     void* stream = parity::stream();
+    // MMVQ_BENCH_STREAMS=2: the timed calls alternate between the engine's stream and a second in-order stream, so a
+    // call may start while the one before it is still finishing (how much the gap between launches costs; the two
+    // streams write the same output, which the timing does not read)
+    const char* streams_setting = std::getenv("MMVQ_BENCH_STREAMS");
+    const bool alternate_streams = streams_setting != nullptr && std::atoi(streams_setting) == 2;
+    sycl::queue* second_queue = alternate_streams ? strata::core::Runtime::get().create_stream(false) : nullptr;
+    void* timing_stream = stream;
     const int columns = argc > 1 ? std::atoi(argv[1]) : 3;
     const bool use_b60_kernels = argc > 2 && argv[2][0] == 'b';
     const char* only_shape = argc > 3 ? argv[3] : nullptr;
@@ -173,7 +180,7 @@ int main(int argc, char** argv) {
                     group_rows[matrix] = rows_per_matrix;
                 }
                 if (kernels::b60_mmvq_group(shape.type_id, shape.matrices, group_weights, group_outputs, group_rows,
-                                            input_q8_1, shape.n_in, columns, stream))
+                                            input_q8_1, shape.n_in, columns, timing_stream))
                     return;
             }
             native_kernels();
@@ -209,9 +216,12 @@ int main(int argc, char** argv) {
             const auto trial_start = std::chrono::steady_clock::now();
             for (int call = 0; call < CALLS_PER_TRIAL; ++call) {
                 use_next_copy();
+                if (alternate_streams) timing_stream = call % 2 ? static_cast<void*>(second_queue) : stream;
                 timed_call();
             }
             queue.wait();
+            if (second_queue != nullptr) second_queue->wait();
+            timing_stream = stream;
             const double microseconds =
                 std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - trial_start).count();
             best_microseconds = std::min(best_microseconds, microseconds / CALLS_PER_TRIAL);
