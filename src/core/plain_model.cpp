@@ -3084,6 +3084,8 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
     if (hand_in != nullptr) std::memcpy(h_in_, hand_in, (size_t) T * (size_t) hand_w_ * 4);
     pcie_probe_before();
     const double pool0 = disp_.ms_plan + disp_.ms_actq + disp_.ms_jobs + disp_.ms_run;
+    const double dt0[4] = {disp_.ms_plan, disp_.ms_actq, disp_.ms_jobs, disp_.ms_run};   // STRATA_GLM_DECODE_TIMING
+    const int64_t dt_j0 = disp_.multi_misses, dt_e0 = disp_.experts;
     // while the form is timed, the one-row windows take the two in turns (the same tokens either way)
     const bool timing = eager_ == -1 && T == 1;
     const bool eager = eager_ == 1 || (timing && (eager_trial_ & 1) != 0);
@@ -3122,6 +3124,26 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
     pool_ms_ += disp_.ms_plan + disp_.ms_actq + disp_.ms_jobs + disp_.ms_run - pool0;
     win_ms_ += win_ms;
     ++windows_;
+    // XeMaya experiment (b60-decode-timing): STRATA_GLM_DECODE_TIMING=1 prints, every 32 windows of more than one row
+    // (the drafts' checks), where a window's host time went: the CPU experts' dispatch sections (plan, act queue,
+    // jobs, run), the rest (the GPU's work the host waits for), the CPU's jobs and layers a window.
+    if (static const bool dt = std::getenv("STRATA_GLM_DECODE_TIMING") != nullptr; dt && T > 1) {
+        struct Acc { double win = 0, plan = 0, actq = 0, jobs = 0, run = 0; int64_t n = 0, nj = 0, nl = 0, ex = 0; };
+        static Acc a;
+        a.win += win_ms;
+        a.plan += disp_.ms_plan - dt0[0]; a.actq += disp_.ms_actq - dt0[1];
+        a.jobs += disp_.ms_jobs - dt0[2]; a.run += disp_.ms_run - dt0[3];
+        a.nj += disp_.multi_misses - dt_j0; a.nl += disp_.layers; a.ex += disp_.experts - dt_e0;
+        if (++a.n == 32) {
+            const double n = (double) a.n, cpu = a.plan + a.actq + a.jobs + a.run;
+            std::fprintf(stderr, "decode-timing T %d win %.2f ms | cpu plan %.2f actq %.2f jobs %.2f run %.2f "
+                                 "(all %.2f) | rest %.2f | CPU jobs %.1f layers %.1f routed %.1f a window\n",
+                         T, a.win / n, a.plan / n, a.actq / n, a.jobs / n, a.run / n, cpu / n, (a.win - cpu) / n,
+                         (double) a.nj / n, (double) a.nl / n, (double) a.ex / n);
+            a = Acc{};
+        }
+    }
+
     return defer || after_rows(T, pos, err);
 }
 
