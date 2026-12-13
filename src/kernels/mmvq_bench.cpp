@@ -24,7 +24,9 @@ int main(int argc, char** argv) {
     const bool own = argc > 2 && argv[2][0] == 'b';   // "b": the B60 kernels where they apply, checked against native
     struct Shape { const char* name; int type; int n_in, n_out, per_token; };   // type 4: Q4_K, 6: Q6_K
     const Shape shapes[] = {
-        {"attn_q/k/v (KDA)", 4, 4096, 8192, 72},  {"attn_output (KDA)", 4, 8192, 4096, 24},
+        {"attn_q/k/v (KDA)", 4, 4096, 8192, 72},
+        // q, k and v of a KDA layer in one launch (they share the input): 0 a token, only to see a launch's size
+        {"attn_qkv as one (KDA)", 4, 4096, 3 * 8192, 0},  {"attn_output (KDA)", 4, 8192, 4096, 24},
         {"attn_output (DSA)", 4, 16384, 4096, 7}, {"attn_q_b (DSA)", 4, 1536, 16384, 7},
         {"attn_q_a (DSA)", 4, 4096, 1536, 7},     {"kv_a_mqa (DSA)", 4, 4096, 512, 7},
         {"shexp gate/up", 4, 4096, 2048, 56},     {"shexp down", 4, 2048, 4096, 28},
@@ -35,7 +37,9 @@ int main(int argc, char** argv) {
     double total_ms = 0, total_bytes = 0;
     std::printf("%-22s %6s %6s %9s %9s %8s %7s %9s\n", "shape", "n_in", "n_out", "MB", "us/call", "GB/s", "x/tok",
                 "ms/token");
+    const char* only_shape = argc > 3 ? argv[3] : nullptr;   // a part of a shape's name: run only those shapes
     for (const Shape& sh : shapes) {
+        if (only_shape && !std::strstr(sh.name, only_shape)) continue;
         const size_t bpb = sh.type == 4 ? 144 : 210, blocks = (size_t) sh.n_in / 256 * sh.n_out;
         const size_t wbytes = blocks * bpb;
         std::vector<uint8_t> hw(wbytes);
@@ -66,7 +70,8 @@ int main(int argc, char** argv) {
         void* xq = sycl::malloc_device(k::native_q8_1_bytes(sh.n_in, ncols), q);
         float* y = sycl::malloc_device<float>((size_t) sh.n_out * ncols, q);
         k::native_quantize_q8_1(x, xq, sh.n_in, ncols, s);
-        auto native = [&] {
+        auto native = [&] {   // the CUDA-layout kernels: native_q4_k_mmvq with the B60 kernel switched off
+            k::b60_mmvq_set_enabled(false);
             if (sh.type == 4) k::native_q4_k_mmvq(w, xq, y, sh.n_in, sh.n_out, ncols, s);
             else k::native_q6_k_mmvq(w, xq, y, sh.n_in, sh.n_out, ncols, s);
         };
@@ -75,7 +80,10 @@ int main(int argc, char** argv) {
             next_copy = (next_copy + 1) % weight_copies;
         };
         auto run = [&] {
-            if (own && sh.type == 4 && k::b60_q4_k_mmvq(w, xq, y, sh.n_in, sh.n_out, ncols, s)) return;
+            if (own) {
+                k::b60_mmvq_set_enabled(true);
+                if (sh.type == 4 && k::b60_q4_k_mmvq(w, xq, y, sh.n_in, sh.n_out, ncols, s)) return;
+            }
             native();
         };
         double relerr = 0;

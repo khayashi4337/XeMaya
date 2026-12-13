@@ -31,6 +31,7 @@
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -54,7 +55,10 @@ struct Q4KBlock {
     uint8_t codes[VALUES_PER_Q4K_BLOCK / 2];         // 4-bit codes: a byte holds sub-block 2p's and 2p+1's value
 };
 struct Q81Block {
-    sycl::half2 d_and_sum;                           // the codes' scale d8, and the original values' sum
+    // the codes' scale d8, and the sum of the original float values.  This kernel uses only d8: the min term needs
+    // d8 * sum(codes), which ggml's CUDA mmvq (and native_mmvq.cpp) compute from the codes, not this stored sum
+    // of the floats; taking the stored one would change the results by more than rounding.
+    sycl::half2 d_and_sum;
     int8_t codes[VALUES_PER_Q8_1_BLOCK];
 };
 static_assert(sizeof(Q4KBlock) == 144 && sizeof(Q81Block) == 36, "ggml's block_q4_K and block_q8_1");
@@ -78,23 +82,36 @@ constexpr int ONE_IN_EACH_BYTE = 0x01010101;   // dp4a with it: the sum of the o
 constexpr int SIX_BIT_MASK = 0x3F, FOUR_BIT_MASK = 0xF, HIGH_TWO_BITS_SHIFT = 6;
 
 // ---- the launch shape ----
-// Sub-groups of a work-group: they share one copy of the activations in local memory, so more of them copy less
-// often; 8 (a 128-lane work-group) is the smallest that kept the copy out of the B60's time (2026-12-14).
+// Sub-groups of a work-group: they share one copy of the activations in local memory, so more of them copy it
+// less often, but a larger work-group with its local memory leaves fewer work-groups running at once.  8 (a
+// 128-lane work-group) is the size the read-only probes (experiments/mmvq-own/pattern*.cpp) reached 443-450 GB/s
+// with on the B60; other sizes were not measured for this kernel.
 constexpr int SUB_GROUPS_PER_WORK_GROUP = 8;
 constexpr int MAX_ACTIVATION_COLUMNS = 4;      // the decode's verify window is at most 3 tokens
 // The default register file is 128 registers of 64 bytes for 16 lanes: 512 bytes a lane.  A kernel whose
-// weight blocks and activations in flight need more than this share of it asks for the large register file.
+// weight blocks and activations in flight need more than this share of it asks for the large register file
+// (256 registers), which halves the threads an execution unit runs at once, so it is asked for only when needed.
+// REGISTER_BYTES_LEFT_FOR_THE_REST is an estimate of the rest a lane keeps live (indices, the sums, a
+// sub-block's unpacked codes): with it, 2 rows and 1 column (328 bytes) stay in the default file, and IGC's dump
+// of that kernel shows numGRF=128 and no spills (2026-12-14, IGC 2.28.4); 2 rows and 3 columns (408) do not.
 constexpr int DEFAULT_REGISTER_BYTES_PER_LANE = 512;
 constexpr int REGISTER_BYTES_LEFT_FOR_THE_REST = 112;
 
 template<int SUB_GROUP_SIZE, int COLUMNS, int LANES_PER_ROW, int ROWS_PER_LANE>
 struct Q4KTimesQ81Kernel {
-    const uint8_t* weights;          // n_out rows of n_in / 256 Q4KBlocks
+    // n_out rows of n_in / 256 Q4KBlocks, as 16-byte vectors: typed so the compiler knows each load is a whole
+    // aligned vector (b60_q4_k_mmvq checks the alignment)
+    const Vector16Bytes* weight_vectors;
     const uint8_t* activations;      // COLUMNS columns of n_in / 32 Q81Blocks
     float* output;                   // COLUMNS columns of n_out floats
     int n_in, n_out;
     // the staged activations: their codes as [column][half][sub_block][block_in_row] 16-byte vectors, and
-    // [column][sub_block][block_in_row] (d8, d8 * sum of the codes)
+    // [column][sub_block][block_in_row] (d8, d8 * sum of the codes).
+    // Why block_in_row is the fastest index: at one step the 16 lanes of a sub-group hold 16 consecutive blocks
+    // and all read the same sub_block, so with this order they read 16 consecutive vectors.  In the natural order
+    // ([block][sub_block], as in global memory) they would be 8 sub-blocks x 32 bytes = 256 bytes apart, all on
+    // the same local-memory bank, and would be served one after another (this cost 30% on the B60: 3 columns of
+    // attn_q took 121 us before the reorder, 92 after).
     sycl::local_accessor<sycl::int4, 1> staged_codes;
     sycl::local_accessor<sycl::float2, 1> staged_scale_and_sum;
 
@@ -132,7 +149,9 @@ struct Q4KTimesQ81Kernel {
         return ((std::size_t) column * SUB_BLOCKS_PER_Q4K_BLOCK + sub_block) * blocks_per_row + block_in_row;
     }
 
-    // Every lane of the work-group copies some of the activation blocks into local memory.
+    // Every lane of the work-group copies some of the activation blocks into local memory, and computes the min
+    // term's factor d8 * sum(codes) once here: it depends only on the activations, so doing it per weight row (as
+    // the native kernels do) repeats it for every row.
     void stage_activations(const sycl::nd_item<1>& item, int blocks_per_row) const {
         const int q81_blocks_per_column = n_in / VALUES_PER_Q8_1_BLOCK;
         const int lanes_in_work_group = (int) item.get_local_range(0);
@@ -157,9 +176,6 @@ struct Q4KTimesQ81Kernel {
 
     void operator()(sycl::nd_item<1> item) const {
         const int blocks_per_row = n_in / VALUES_PER_Q4K_BLOCK;
-        stage_activations(item, blocks_per_row);
-        sycl::group_barrier(item.get_group());
-
         const sycl::sub_group sub_group = item.get_sub_group();
         const int lane = (int) sub_group.get_local_linear_id();
         const int lane_in_row = lane % LANES_PER_ROW;
@@ -167,16 +183,15 @@ struct Q4KTimesQ81Kernel {
         const int sub_group_index = (int) (item.get_group(0) * SUB_GROUPS_PER_WORK_GROUP + sub_group.get_group_linear_id());
         const int first_row = sub_group_index * ROWS_SHARING_A_SUB_GROUP * ROWS_PER_LANE + lane / LANES_PER_ROW;
 
-        float sums[ROWS_PER_LANE][COLUMNS] = {};
-        for (int block_in_row = lane_in_row; block_in_row < blocks_per_row; block_in_row += LANES_PER_ROW) {
-            // the rows' weight blocks, 16 bytes at a time
-            uint32_t block_words[ROWS_PER_LANE][WORDS_PER_Q4K_BLOCK];
+        // the rows' weight blocks at one block_in_row, 16 bytes at a time
+        uint32_t block_words[ROWS_PER_LANE][WORDS_PER_Q4K_BLOCK];
+        auto load_weight_blocks = [&](int block_in_row) {
             #pragma unroll
             for (int row_slot = 0; row_slot < ROWS_PER_LANE; ++row_slot) {
                 // a row past the end reads the last row (a valid address) and its sums are not written
                 const int row = sycl::min(first_row + row_slot * ROWS_SHARING_A_SUB_GROUP, n_out - 1);
-                const auto* block_vectors = reinterpret_cast<const Vector16Bytes*>(
-                    weights + ((std::size_t) row * blocks_per_row + block_in_row) * sizeof(Q4KBlock));
+                const Vector16Bytes* block_vectors =
+                    weight_vectors + ((std::size_t) row * blocks_per_row + block_in_row) * VECTORS_PER_Q4K_BLOCK;
                 #pragma unroll
                 for (int vector_index = 0; vector_index < VECTORS_PER_Q4K_BLOCK; ++vector_index) {
                     const Vector16Bytes vector = block_vectors[vector_index];
@@ -185,6 +200,17 @@ struct Q4KTimesQ81Kernel {
                         block_words[row_slot][WORDS_PER_VECTOR * vector_index + word_in_vector] = vector[word_in_vector];
                 }
             }
+        };
+        // The first blocks' loads go out before the activations are staged, so the memory works on them while the
+        // work-group copies and waits at the barrier.  (On the B60 the gain was within the run-to-run noise of
+        // mmvq_bench, about 5%; it is kept because it cannot be slower.)
+        if (lane_in_row < blocks_per_row) load_weight_blocks(lane_in_row);
+        stage_activations(item, blocks_per_row);
+        sycl::group_barrier(item.get_group());
+
+        float sums[ROWS_PER_LANE][COLUMNS] = {};
+        for (int block_in_row = lane_in_row; block_in_row < blocks_per_row; block_in_row += LANES_PER_ROW) {
+            if (block_in_row != lane_in_row) load_weight_blocks(block_in_row);   // the first was loaded above
             #pragma unroll
             for (int sub_block = 0; sub_block < SUB_BLOCKS_PER_Q4K_BLOCK; ++sub_block) {
                 // this sub-block's activations, read once for all the lane's rows
@@ -204,6 +230,10 @@ struct Q4KTimesQ81Kernel {
                     int scale, min;
                     unpack_scale_and_min(block_words[row_slot], sub_block, scale, min);
                     const sycl::half2 d_and_dmin = sycl::bit_cast<sycl::half2>(block_words[row_slot][0]);
+                    // A Q4_K value is d * scale * code - dmin * min (code 0..15), so a sub-block's dot product
+                    // with the activations (d8 * q8) is
+                    //   d * scale * d8 * sum(code * q8)  -  dmin * min * d8 * sum(q8)
+                    // where the second sum is the staged d8 * sum(codes) (activation_scale_and_sum.y).
                     const float scale_factor = (float) d_and_dmin[0] * (float) scale;
                     const float min_factor = (float) d_and_dmin[1] * (float) min;
                     // sub-blocks 2p and 2p+1 share 32 bytes of codes: the low nibbles are 2p's, the high 2p+1's
@@ -226,7 +256,9 @@ struct Q4KTimesQ81Kernel {
                 }
             }
         }
-        // add up the lanes of each row and write it
+        // Add up the lanes of each row and write it: the LANES_PER_ROW lanes of a row are neighbours (lane /
+        // LANES_PER_ROW is the row), so exchanging with the lane `offset` away (offset = LANES_PER_ROW / 2, ..., 1)
+        // stays inside the row; after the last step every lane of the row holds the row's total.
         #pragma unroll
         for (int row_slot = 0; row_slot < ROWS_PER_LANE; ++row_slot) {
             const int row = first_row + row_slot * ROWS_SHARING_A_SUB_GROUP;
@@ -249,7 +281,8 @@ struct Q4KTimesQ81Kernel {
     }
 };
 
-// what the kernel needs of a device, asked of it once
+// What the kernel needs of a device, asked of it once a device (the decode runs on one GPU, but the engine can
+// hold several: keyed by the device).
 constexpr int SUB_GROUP_SIZE = 16;
 struct DeviceFit {
     bool has_sub_group_size;          // the device runs SUB_GROUP_SIZE-lane sub-groups
@@ -269,7 +302,10 @@ const DeviceFit& device_fit(sycl::queue& queue) {
     const auto sizes = device.get_info<sycl::info::device::sub_group_sizes>();
     fit.has_sub_group_size = std::find(sizes.begin(), sizes.end(), (std::size_t) SUB_GROUP_SIZE) != sizes.end();
     fit.local_memory_bytes = device.get_info<sycl::info::device::local_mem_size>();
-    try {   // the large register file: built if the device and its compiler take it
+    // The large register file: building a kernel that asks for it throws where the device or its compiler does
+    // not offer it (as xmx_gemm.cpp's large_grf_ok checks).  The probe is the largest kernel this file launches,
+    // so a device that builds it builds every one that needs the large file.
+    try {
         using Probe = Q4KTimesQ81Kernel<SUB_GROUP_SIZE, MAX_ACTIVATION_COLUMNS, SUB_GROUP_SIZE, 4>;
         static_assert(Probe::NEEDS_LARGE_REGISTER_FILE);
         (void) sycl::get_kernel_bundle<sycl::bundle_state::executable>(queue.get_context(), {device},
@@ -292,20 +328,38 @@ void launch(sycl::queue& queue, const uint8_t* weights, const uint8_t* activatio
             sycl::range<1>(COLUMNS * q81_blocks_per_column * ACTIVATION_HALVES), handler);
         sycl::local_accessor<sycl::float2, 1> staged_scale_and_sum(sycl::range<1>(COLUMNS * q81_blocks_per_column), handler);
         handler.parallel_for(sycl::nd_range<1>(work_groups * lanes_per_work_group, lanes_per_work_group),
-                             Kernel{weights, activations, output, n_in, n_out, staged_codes, staged_scale_and_sum});
+                             Kernel{reinterpret_cast<const Vector16Bytes*>(weights), activations, output, n_in, n_out, staged_codes,
+                                    staged_scale_and_sum});
     });
 }
 
-// A row with fewer blocks than the sub-group has lanes shares the sub-group with others (a power-of-two share each).
+// How many lanes share a row: the sub-group's lanes split a row's blocks, and a row with fewer blocks than that
+// shares the sub-group with other rows (a power-of-two share each).  A lane that reads only one block then adds up
+// and writes, before the memory has delivered much: attn_q (4096 x 8192, 16 blocks a row) read at 318 GB/s with
+// 16 lanes a row against attn_output's 412 (8192 x 4096, 2 blocks a lane) with the arithmetic left out
+// (mmvq_bench, 2026-12-14, the B60).  STRATA_B60_MMVQ_MIN_BLOCKS (an experiment's setting, default 1): the
+// fewest blocks a lane should read, by giving a row fewer lanes.
+int min_blocks_per_lane_setting() {
+    static const int blocks = [] {
+        const char* value = std::getenv("STRATA_B60_MMVQ_MIN_BLOCKS");
+        return value ? std::max(1, std::atoi(value)) : 1;
+    }();
+    return blocks;
+}
+
 template<int COLUMNS, int ROWS_PER_LANE>
 void launch_for_row_width(sycl::queue& queue, const uint8_t* weights, const uint8_t* activations, float* output,
                           int n_in, int n_out) {
     const int blocks_per_row = n_in / VALUES_PER_Q4K_BLOCK;
-    if (blocks_per_row >= SUB_GROUP_SIZE)
+    const int min_blocks = min_blocks_per_lane_setting();
+    auto lanes_fit = [&](int lanes_per_row) { return blocks_per_row >= lanes_per_row * min_blocks; };
+    if (lanes_fit(SUB_GROUP_SIZE))
         launch<COLUMNS, SUB_GROUP_SIZE, ROWS_PER_LANE>(queue, weights, activations, output, n_in, n_out);
-    else if (blocks_per_row >= SUB_GROUP_SIZE / 2)
+    else if (lanes_fit(SUB_GROUP_SIZE / 2))
         launch<COLUMNS, SUB_GROUP_SIZE / 2, ROWS_PER_LANE>(queue, weights, activations, output, n_in, n_out);
-    else launch<COLUMNS, SUB_GROUP_SIZE / 4, ROWS_PER_LANE>(queue, weights, activations, output, n_in, n_out);
+    else if (lanes_fit(SUB_GROUP_SIZE / 4))
+        launch<COLUMNS, SUB_GROUP_SIZE / 4, ROWS_PER_LANE>(queue, weights, activations, output, n_in, n_out);
+    else launch<COLUMNS, SUB_GROUP_SIZE / 8, ROWS_PER_LANE>(queue, weights, activations, output, n_in, n_out);
 }
 
 // How many rows a lane holds: the most (of 4, 2, 1) whose weight blocks and activations fit the register file the
@@ -340,13 +394,22 @@ void launch_for_columns(sycl::queue& queue, const DeviceFit& fit, const uint8_t*
 }
 }  // namespace
 
+namespace {
+// -1: not set by b60_mmvq_set_enabled, so STRATA_B60_MMVQ decides; 0 or 1: set
+std::atomic<int> enabled_override{-1};
+}
+
 bool b60_mmvq_enabled() {
-    static const bool enabled = [] {
+    const int forced = enabled_override.load(std::memory_order_relaxed);
+    if (forced >= 0) return forced == 1;
+    static const bool enabled_by_environment = [] {
         const char* value = std::getenv("STRATA_B60_MMVQ");
         return !(value && value[0] == '0');
     }();
-    return enabled;
+    return enabled_by_environment;
 }
+
+void b60_mmvq_set_enabled(bool enabled) { enabled_override.store(enabled ? 1 : 0, std::memory_order_relaxed); }
 
 bool b60_q4_k_mmvq(const void* weights, const void* x_q8_1, float* output, int n_in, int n_out, int ncols, void* stream) {
     if (!b60_mmvq_enabled() || n_in % VALUES_PER_Q4K_BLOCK != 0 || n_out <= 0 || ncols < 1

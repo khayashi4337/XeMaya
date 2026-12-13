@@ -37,6 +37,7 @@
 #include "q8_1_finite.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/core/runtime.hpp"
+#include "strata/kernels/b60_mmvq.hpp"
 #include "cuda_intrinsics.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_native_mmvq
 #include "strata/kernels/device_arch_tag.hpp"
@@ -842,8 +843,17 @@ void native_q3_k_mmvq(const void* w, const void* x, float* y, int n_in, int n_ou
 void native_q3_k_f32(const void* w, const float* x, void* xq, float* y, int n_in, int n_out, int ncols, void* s) { mmvq_f32<Q3KTraits>(w, x, xq, y, n_in, n_out, ncols, s); }
 void native_iq4_xs_mmvq(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* s) { mmvq<IQ4XSTraits>(w, x, y, n_in, n_out, ncols, s); }
 void native_iq4_xs_f32(const void* w, const float* x, void* xq, float* y, int n_in, int n_out, int ncols, void* s) { mmvq_f32<IQ4XSTraits>(w, x, xq, y, n_in, n_out, ncols, s); }
-void native_q4_k_mmvq(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* s) { mmvq<Q4KTraits>(w, x, y, n_in, n_out, ncols, s); }
-void native_q4_k_f32(const void* w, const float* x, void* xq, float* y, int n_in, int n_out, int ncols, void* s) { mmvq_f32<Q4KTraits>(w, x, xq, y, n_in, n_out, ncols, s); }
+// XeMaya (b60-decode): the layout for 16-lane sub-groups first (b60_mmvq.cpp), this one where it does not apply
+void native_q4_k_mmvq(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* s) {
+    if (b60_q4_k_mmvq(w, x, y, n_in, n_out, ncols, s)) return;
+    mmvq<Q4KTraits>(w, x, y, n_in, n_out, ncols, s);
+}
+void native_q4_k_f32(const void* w, const float* x, void* xq, float* y, int n_in, int n_out, int ncols, void* s) {
+    validate_pointer(x);
+    validate_pointer(xq);
+    native_quantize_q8_1(x, xq, n_in, ncols, s);
+    native_q4_k_mmvq(w, xq, y, n_in, n_out, ncols, s);
+}
 void native_q6_k_mmvq(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* s) { mmvq<Q6KTraits>(w, x, y, n_in, n_out, ncols, s); }
 void native_q6_k_f32(const void* w, const float* x, void* xq, float* y, int n_in, int n_out, int ncols, void* s) { mmvq_f32<Q6KTraits>(w, x, xq, y, n_in, n_out, ncols, s); }
 void native_q4_0_mmvq(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* s) { mmvq<Q40Traits>(w, x, y, n_in, n_out, ncols, s); }

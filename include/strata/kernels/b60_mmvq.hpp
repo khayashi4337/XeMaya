@@ -10,4 +10,6 @@ namespace strata::kernels {
 // memory for the activations.  The caller then takes native_q4_k_mmvq.
 bool b60_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 bool b60_mmvq_enabled();   // STRATA_B60_MMVQ (default on); =0 keeps the native kernels
+// for tests and benchmarks: compare against the native kernels in one process (overrides STRATA_B60_MMVQ)
+void b60_mmvq_set_enabled(bool enabled);
 }
