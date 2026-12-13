@@ -103,20 +103,25 @@ void PlainModel::pregate_count(int rows) {
     using Stats = PregateStats;
     const int64_t K = spec_.n_expert_used;
     const size_t rows_per_layer = (size_t) opt_.max_t;
-    // layer ml's guesses were written by layer ml - 1, for the trunk's layers that have a block after them
-    for (int64_t ml = 1; ml < pregate_.moe_layers && spec_.n_dense_lead + ml < (int64_t) gblocks_.size(); ++ml) {
-        const int32_t* layer_guesses = pregate_.guesses_host + (size_t) ml * rows_per_layer * Stats::kGuessesPerRow;
+    // layer ml's guesses were written by layer ml - 1; inputs 1 to 3 need a layer before that, so from ml = 2
+    for (int64_t ml = 2; ml < pregate_.moe_layers && spec_.n_dense_lead + ml < (int64_t) gblocks_.size(); ++ml) {
         const int32_t* layer_actual = pregate_.actual_host + (size_t) ml * rows_per_layer * (size_t) K;
         for (int row = 0; row < rows; ++row) {
             const int32_t* row_actual = layer_actual + (size_t) row * (size_t) K;
-            int list_offset = 0;
-            for (int list = 0; list < 3; ++list) {
-                const int guess_size = Stats::kGuessSizes[list];
-                const int32_t* row_guesses = layer_guesses + (size_t) list_offset * rows + (size_t) row * guess_size;
-                for (int64_t chosen = 0; chosen < K; ++chosen)
-                    if (std::find(row_guesses, row_guesses + guess_size, row_actual[chosen]) != row_guesses + guess_size)
-                        ++pregate_.found[list];
-                list_offset += guess_size;
+            for (int input = 0; input < Stats::kInputs; ++input) {
+                const int32_t* lists = pregate_.guesses_host +
+                                       ((size_t) ml * Stats::kInputs + (size_t) input) * rows_per_layer *
+                                           Stats::kGuessesPerInput;
+                int list_offset = 0;
+                for (int list = 0; list < 3; ++list) {
+                    const int guess_size = Stats::kGuessSizes[list];
+                    const int32_t* row_guesses = lists + (size_t) list_offset * rows + (size_t) row * guess_size;
+                    for (int64_t chosen = 0; chosen < K; ++chosen)
+                        if (std::find(row_guesses, row_guesses + guess_size, row_actual[chosen]) !=
+                            row_guesses + guess_size)
+                            ++pregate_.found[input][list];
+                    list_offset += guess_size;
+                }
             }
             pregate_.actual_count += K;
         }
@@ -125,10 +130,16 @@ void PlainModel::pregate_count(int rows) {
 
 void PlainModel::pregate_report() const {
     if (!pregate_.enabled || pregate_.actual_count == 0) return;
-    std::fprintf(stderr, "strata plain: STRATA_PREGATE_STATS: of %lld actual experts, the next layer's router one layer "
-                         "early held %.1f%% in its top 8, %.1f%% in its top 16, %.1f%% in its top 32\n",
-                 (long long) pregate_.actual_count, 100.0 * pregate_.found[0] / pregate_.actual_count,
-                 100.0 * pregate_.found[1] / pregate_.actual_count, 100.0 * pregate_.found[2] / pregate_.actual_count);
+    static const char* const input_names[PregateStats::kInputs] = {
+        "this layer's input (one layer early)", "the layer before's input (two layers early)",
+        "2 x this - before (the change carried on)", "the mean of the two"};
+    std::fprintf(stderr, "strata plain: STRATA_PREGATE_STATS: %lld actual experts; the next layer's router on\n",
+                 (long long) pregate_.actual_count);
+    for (int input = 0; input < PregateStats::kInputs; ++input)
+        std::fprintf(stderr, "strata plain:   %-44s top 8 %.1f%%, top 16 %.1f%%, top 32 %.1f%%\n", input_names[input],
+                     100.0 * pregate_.found[input][0] / pregate_.actual_count,
+                     100.0 * pregate_.found[input][1] / pregate_.actual_count,
+                     100.0 * pregate_.found[input][2] / pregate_.actual_count);
 }
 
 PlainModel::~PlainModel() {

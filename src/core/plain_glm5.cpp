@@ -397,10 +397,12 @@ bool PlainModel::load_glm5(std::string& err) {
     if (const char* pregate_setting = std::getenv("STRATA_PREGATE_STATS"); pregate_setting && pregate_setting[0] == '1') {
         using Stats = PregateStats;
         const uint64_t moe_layers = (uint64_t) std::max<int64_t>(0, s.n_layer - s.n_dense_lead);
-        const uint64_t guess_bytes = moe_layers * T * Stats::kGuessesPerRow * 4, actual_bytes = moe_layers * T * K * 4;
+        const uint64_t guess_bytes = moe_layers * Stats::kInputs * T * Stats::kGuessesPerInput * 4;
+        const uint64_t actual_bytes = moe_layers * T * K * 4;
         const int largest_guess = Stats::kGuessSizes[2];
         if (!mapped(guess_bytes, (void**) &pregate_.guesses_host, (void**) &pregate_.guesses_device) ||
             !mapped(actual_bytes, (void**) &pregate_.actual_host, (void**) &pregate_.actual_device) ||
+            !dev(&pregate_.previous_input, T * N * 4) || !dev(&pregate_.combined_input, T * N * 4) ||
             !dev(&pregate_.scratch_logits, T * E * 4) || !dev(&pregate_.scratch_weights, T * (uint64_t) largest_guess * 4)) {
             err = "plain model: no memory for STRATA_PREGATE_STATS";
             return false;
@@ -660,18 +662,39 @@ bool PlainModel::record_moe(const GBlock& b, int64_t ml, int T, uint32_t& ring, 
         k::glm5_router_sigmoid(rlog_, b.router_b, T, (int) E, (int) K, s.expert_weights_norm, scale,
                                pregate_.actual_device + (size_t) ml * rows_per_layer * K, w_, cs);
         const int64_t next_layer = s.n_dense_lead + ml + 1;
+        const int64_t input_floats = (int64_t) T * N;
         if (ml + 1 < pregate_.moe_layers && next_layer < (int64_t) gblocks_.size()) {
             const GBlock& next_block = gblocks_[(size_t) next_layer];
-            k::f32_gemv_fp32_mmvf_multi(hn_, N, next_block.router, pregate_.scratch_logits, E, N, E, T, cs);
-            int32_t* next_layer_guesses = pregate_.guesses_device + (size_t) (ml + 1) * rows_per_layer * Stats::kGuessesPerRow;
-            // the three lists, each [T][size], one after another in the row block of T * kGuessesPerRow
-            int list_offset = 0;
-            for (int guess_size : Stats::kGuessSizes) {
-                k::glm5_router_sigmoid(pregate_.scratch_logits, next_block.router_b, T, (int) E, guess_size, false, 1.0f,
-                                       next_layer_guesses + (size_t) list_offset * T, pregate_.scratch_weights, cs);
-                list_offset += guess_size;
+            // one input's three lists for the next layer, each [T][size], one after another
+            auto guess_from = [&](const float* input, int input_index) {
+                k::f32_gemv_fp32_mmvf_multi(input, N, next_block.router, pregate_.scratch_logits, E, N, E, T, cs);
+                int32_t* lists = pregate_.guesses_device +
+                                 ((size_t) (ml + 1) * Stats::kInputs + (size_t) input_index) * rows_per_layer *
+                                     Stats::kGuessesPerInput;
+                int list_offset = 0;
+                for (int guess_size : Stats::kGuessSizes) {
+                    k::glm5_router_sigmoid(pregate_.scratch_logits, next_block.router_b, T, (int) E, guess_size, false,
+                                           1.0f, lists + (size_t) list_offset * T, pregate_.scratch_weights, cs);
+                    list_offset += guess_size;
+                }
+            };
+            guess_from(hn_, 0);
+            if (ml >= 1) {   // the layer before's input is this window's (written by the MoE layer before)
+                guess_from(pregate_.previous_input, 1);
+                // 2 * this - before: the change from the layer before's input, one step further
+                k::copy_from_mapped(pregate_.combined_input, pregate_.previous_input, input_floats, cs);
+                k::scale_inplace(pregate_.combined_input, input_floats, -1.0f, cs);
+                k::add_inplace(pregate_.combined_input, hn_, input_floats, cs);
+                k::add_inplace(pregate_.combined_input, hn_, input_floats, cs);
+                guess_from(pregate_.combined_input, 2);
+                // the mean of the two
+                k::copy_from_mapped(pregate_.combined_input, pregate_.previous_input, input_floats, cs);
+                k::add_inplace(pregate_.combined_input, hn_, input_floats, cs);
+                k::scale_inplace(pregate_.combined_input, input_floats, 0.5f, cs);
+                guess_from(pregate_.combined_input, 3);
             }
         }
+        k::copy_from_mapped(pregate_.previous_input, hn_, input_floats, cs);
     }
     moe_publish(ring, T, cs);
     {   // the shared expert while the host serves: gate / up from hn_'s q8_1, the clamp, down
