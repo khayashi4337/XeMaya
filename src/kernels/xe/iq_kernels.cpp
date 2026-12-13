@@ -1223,6 +1223,124 @@ inline bool expert_iq1s_fused_on() {
     return on;
 }
 
+// ---------------------------------------------------------------- IQ1_S rows a lane, 16-byte reads (XeMaya, trial)
+// XeMaya (b60-expert-stage, a speed trial; not bitwise the canonical rows): each lane takes one whole gate or up row
+// of an IQ1_S expert and walks its blocks in order.  A block is 50 bytes, so in a 16-byte-aligned row block b starts
+// 2 * (b % 8) bytes past a 16-byte boundary: eight patterns, the same for every lane at the same step.  The lane reads
+// the 64 bytes around the block as four 16-byte loads and takes the fields out with the pattern's constant shift.
+// The sum runs over the row's blocks in order on one lane (the canonical rows add over 16 lanes and a butterfly), so
+// the result differs from the CPU's in the last bits; this kernel is only for measuring (STRATA_EXPERT_ROWLANE=1).
+
+/// The byte at `position` of a 64-byte window held as 16 words.
+///   window    the 16 little-endian words (four 16-byte loads)
+///   position  the byte, 0..63 (a constant after unrolling)
+/// Returns the byte as an unsigned value.
+inline uint32_t window_byte(const uint32_t (&window)[16], int position) {
+    return (window[position >> 2] >> (8 * (position & 3))) & 0xFFu;
+}
+
+/// The 16-bit value at an even `position` of the window (two bytes, little-endian).
+inline uint32_t window_half(const uint32_t (&window)[16], int position) {
+    return (window[position >> 2] >> (8 * (position & 3))) & 0xFFFFu;
+}
+
+/// One IQ1_S block (50 bytes at `shift` bytes into the window) against one q8_1 activation row's 8 blocks.
+///   window      the 64 bytes around the block
+///   shift       where the block starts in the window: 2 * (block % 8), one of the eight patterns
+///   activation  the activation's 8 q8_1 blocks for this weight block
+///   grid        the IQ1_S codebook (iq1s_grid_gpu or its copy in local memory)
+/// Returns the block's contribution to the row's sum (Split<19>::apply's arithmetic for each of its 8 sub-blocks).
+template<int SHIFT>
+inline float iq1s_window_dot(const uint32_t (&window)[16], const block_q8_1* activation, const uint32_t* grid) {
+    const uint32_t d_bits = window_half(window, SHIFT);
+    const float d = (float) sycl::bit_cast<sycl::half>((uint16_t) d_bits);
+    float sum = 0.0f;
+#pragma unroll
+    for (int sub_block = 0; sub_block < 8; ++sub_block) {
+        const uint32_t qh = window_half(window, SHIFT + 34 + 2 * sub_block);
+        int sumi = 0;
+#pragma unroll
+        for (int quarter = 0; quarter < 4; ++quarter) {
+            const uint32_t code = window_byte(window, SHIFT + 2 + 4 * sub_block + quarter) | (((qh >> (3 * quarter)) & 0x07u) << 8);
+            const int word = (int) grid[code];
+            sumi = dp4a((word >> 0) & 0x0F0F0F0F, get_int_b4(activation[sub_block].qs, 2 * quarter + 0), sumi);
+            sumi = dp4a((word >> 4) & 0x0F0F0F0F, get_int_b4(activation[sub_block].qs, 2 * quarter + 1), sumi);
+        }
+        const float d1q = d * (float) (((qh >> 11) & 0x0E) + 1);
+        const float delta = -1.0f + IQ1S_DELTA - (float) (qh & 0x8000) * (2.0f * IQ1S_DELTA / 0x8000);
+        sum += d1q * (low_half(activation[sub_block].ds) * (float) sumi + (float) activation[sub_block].ds[1] * delta);
+    }
+    return sum;
+}
+
+/// The IQ1_S gate and up rows of the groups' experts, a row a lane (above), into gate/up as launch_native_gu writes.
+/// Arguments as launch_native_gu's (part -1).  The rows must be 16-byte aligned (checked by the caller).
+/// Returns the kernel's event.
+inline sycl::event launch_iq1s_gu_rowlane(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
+                                          const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok,
+                                          const block_q8_1* xq, NativeExpertLayout L, float* gate, float* up) {
+    constexpr int kSubGroups = 4;                      // a work-group: 128 rows
+    constexpr int kGridWords = 2048;                   // iq1s_grid_gpu
+    constexpr int kWindowBytes = 64;                   // four 16-byte loads around a 50-byte block
+    const int rows = (int) (2 * L.n_ff);
+    const size_t row_groups = (size_t) ((rows + kSubGroups * kWarp - 1) / (kSubGroups * kWarp));
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> local_grid(sycl::range<1>(kGridWords), h);
+        h.parallel_for(sycl::nd_range<2>({cap_groups, row_groups * kSubGroups * kWarp}, {1, kSubGroups * kWarp}),
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kWarp)]] {
+            const int thread = (int) it.get_local_id(1);
+            for (int i = thread; i < kGridWords; i += kSubGroups * kWarp) local_grid[i] = iq1s_grid_gpu[i];
+            sycl::group_barrier(it.get_group());
+            const uint32_t* grid = local_grid.template get_multi_ptr<sycl::access::decorated::no>().get();
+            const int row = (int) it.get_global_id(1);
+            if (row >= rows) return;
+            const bool is_up = row >= L.n_ff;
+            const int r = is_up ? row - (int) L.n_ff : row;
+            const int blocks = (int) (L.n_embd / 256), xb = (int) (L.n_embd / 32);
+            for (int g = (int) it.get_group(0); g < *n_groups; g += (int) it.get_group_range(0)) {
+                const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+                const uint8_t* wr = blob + (is_up ? L.up_off + (size_t) r * L.up_row : (size_t) r * L.gu_row);
+                for (int e = grp_start[g]; e < grp_start[g + 1]; ++e) {
+                    const block_q8_1* x = xq + (size_t) ent_tok[e] * xb;
+                    float sum = 0.0f;
+                    for (int block0 = 0; block0 < blocks; block0 += 8) {   // 8 blocks = 400 bytes, 16-byte aligned
+                        const uint8_t* eight = wr + (size_t) block0 * 50;
+                        auto one = [&](auto pattern) {
+                            constexpr int kPattern = decltype(pattern)::value;
+                            constexpr int kStart = kPattern * 50;          // the block's byte in the 8 blocks
+                            constexpr int kAligned = kStart & ~15;
+                            uint32_t window[16];
+                            const auto* pieces = reinterpret_cast<const sycl::uint4*>(eight + kAligned);
+#pragma unroll
+                            for (int piece = 0; piece < kWindowBytes / 16; ++piece) {
+                                // the last block's window may reach past the 400 bytes; stay inside the row
+                                const sycl::uint4 v = (kAligned + 16 * piece < 400) ? pieces[piece] : sycl::uint4(0);
+                                window[4 * piece + 0] = v.x(); window[4 * piece + 1] = v.y();
+                                window[4 * piece + 2] = v.z(); window[4 * piece + 3] = v.w();
+                            }
+                            sum += iq1s_window_dot<kStart - kAligned>(window, x + (size_t) (block0 + kPattern) * 8, grid);
+                        };
+                        one(std::integral_constant<int, 0>{}); one(std::integral_constant<int, 1>{});
+                        one(std::integral_constant<int, 2>{}); one(std::integral_constant<int, 3>{});
+                        one(std::integral_constant<int, 4>{}); one(std::integral_constant<int, 5>{});
+                        one(std::integral_constant<int, 6>{}); one(std::integral_constant<int, 7>{});
+                    }
+                    (is_up ? up : gate)[(size_t) e * L.n_ff + r] = sum;
+                }
+            }
+        });
+    });
+}
+
+/// Whether the trial above is on (STRATA_EXPERT_ROWLANE=1; off by default, measuring only).
+inline bool expert_rowlane_on() {
+    static const bool on = [] {
+        const char* text = std::getenv("STRATA_EXPERT_ROWLANE");
+        return text != nullptr && text[0] == '1';
+    }();
+    return on;
+}
+
 // ---------------------------------------------------------------- the Volta experts (upstream f6330507)
 // Upstream's expert mode 8, gfx906's layout, which upstream runs on sm_70 too (V100-SXM2, a verify window's VRAM call:
 // 227 -> 159 us).  A work-group holds a group's kEntriesPass entries' q8_1 activations and, for a grid format, its
@@ -2433,7 +2551,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const size_t grid_bytes = L.gu_type == 19 ? sizeof(iq1s_grid_gpu) : L.gu_type == 22 ? sizeof(iq2s_grid) : L.gu_type == 16 ? sizeof(iq2xxs_grid)
                               : L.gu_type == 18 ? sizeof(iq3xxs_grid) : L.gu_type == 21 ? sizeof(iq3s_grid) : 0;
     const bool fused_gu = m8 && (L.up_type < 0 || L.up_type == L.gu_type) && (L.gu_type == 16 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 ||
-                                 L.gu_type == 23 || (L.gu_type == 19 && expert_iq1s_fused_on())) &&
+                                 L.gu_type == 23 || (L.gu_type == 19 && expert_iq1s_fused_on() && !expert_rowlane_on())) &&
                           grid_bytes + xbytes + (size_t) kEntriesPass * kM8Rows * sizeof(float) <= local_mem_bytes(q);
     const size_t hbytes = (size_t) kEntriesPass * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
     // XeMaya (b60-expert-stage): IQ2_XXS down rows too, the entries' h in local memory (GLM-5.3-Flash Maya-XS's down
@@ -2487,7 +2605,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             default: throw core::DeviceError("native_expert_grouped: gate/up type " + std::to_string(ty));
         }
     };
-    if (L.up_type >= 0 && L.up_type != L.gu_type) {
+    // the rows a lane trial (above): IQ1_S gate/up with 16-byte aligned rows (the blob, the row size and up_off)
+    const bool rowlane = expert_rowlane_on() && L.gu_type == 19 && (L.up_type < 0 || L.up_type == 19) &&
+                         L.n_embd % 2048 == 0 && L.gu_row % 16 == 0 && L.up_off % 16 == 0;
+    if (rowlane) {
+        launch_iq1s_gu_rowlane(q, cg, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+    } else if (L.up_type >= 0 && L.up_type != L.gu_type) {
         gu_rows(L.gu_type, 0);
         gu_rows(L.up_type, 1);
     } else {
