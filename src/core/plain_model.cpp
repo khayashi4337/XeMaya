@@ -180,6 +180,9 @@ bool PlainModel::guess_start(int64_t ml, int rows, std::string& err) {
         if (free_index >= copies.size()) break;
         auto& copy = copies[free_index];
         slot_kept[free_index] = 1;
+        // (a diagnostic while the experiment runs: STRATA_GUESS_NO_COPY=1 makes the guesses but sends nothing)
+        static const bool no_copy = std::getenv("STRATA_GUESS_NO_COPY") != nullptr;
+        if (no_copy) continue;
         if (!strata::gpu::copy_async_after(cache_.device_slot(copy.slot), guess_copy_source(next, expert, blob_bytes), blob_bytes,
                                            guess_.stream, nullptr, copy.landed)) {
             err = std::string("plain model: a guess slot's copy: ") + strata::gpu::last_error();
@@ -2051,6 +2054,15 @@ void PlainModel::pinned_split() {
     // 0.5-0.8 -> 8.5 s and of Qwen3.6 0.6 -> 5.8 s (both moved: 7.5 and 5.2 s), the load as much shorter (2026-10-26).
     bool any = false;
     for (int f = 1; f <= 16 && !any; ++f) any = pcie_split_m(split_, false, f, f) > 0;
+    // XeMaya experiment (guess-slots): the guess slots copy from the arena as the GPU addresses it, so it moves
+    // there whether or not the PCIe share takes any expert (the start's times decide that, and they vary run to run)
+    // (STRATA_KERNEL_READABLE=1: the same move without the guess slots, to tell the two effects apart)
+    static const bool readable_asked = std::getenv("STRATA_KERNEL_READABLE") != nullptr;
+    if ((guess_.per_layer > 0 || readable_asked) && !src_->pcie_layer(split_.layer)) {
+        std::string guess_why;
+        if (!src_->make_kernel_readable(guess_why))
+            std::fprintf(stderr, "strata plain: the guess slots cannot read the experts' RAM (%s)\n", guess_why.c_str());
+    }
     std::string why;
     if (any && !src_->pcie_layer(split_.layer) && !src_->make_kernel_readable(why)) {
         std::fprintf(stderr, "strata plain: the experts stay registered for copies (%s): the CPU takes every "
