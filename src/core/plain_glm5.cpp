@@ -392,6 +392,23 @@ bool PlainModel::load_glm5(std::string& err) {
         return false;
     }
     xq_ = g_xq_;   // the head's q8_1 rows (head_logits)
+    // XeMaya experiment (expert-pregate): the guesses' and the actual experts' buffers, mapped so the host reads them
+    // after each window (PregateStats)
+    if (const char* pregate_setting = std::getenv("STRATA_PREGATE_STATS"); pregate_setting && pregate_setting[0] == '1') {
+        using Stats = PregateStats;
+        const uint64_t moe_layers = (uint64_t) std::max<int64_t>(0, s.n_layer - s.n_dense_lead);
+        const uint64_t guess_bytes = moe_layers * T * Stats::kGuessesPerRow * 4, actual_bytes = moe_layers * T * K * 4;
+        const int largest_guess = Stats::kGuessSizes[2];
+        if (!mapped(guess_bytes, (void**) &pregate_.guesses_host, (void**) &pregate_.guesses_device) ||
+            !mapped(actual_bytes, (void**) &pregate_.actual_host, (void**) &pregate_.actual_device) ||
+            !dev(&pregate_.scratch_logits, T * E * 4) || !dev(&pregate_.scratch_weights, T * (uint64_t) largest_guess * 4)) {
+            err = "plain model: no memory for STRATA_PREGATE_STATS";
+            return false;
+        }
+        pregate_.moe_layers = (int64_t) moe_layers;
+        pregate_.enabled = true;
+        std::fprintf(stderr, "strata plain: STRATA_PREGATE_STATS: guessing each MoE layer's experts one layer early\n");
+    }
     if (!strata::gpu::stream_sync(cs_)) { err = "plain model: the uploads failed"; return false; }
     setup_int2();   // before the expert tier takes what VRAM is left
     if (!open_experts(err)) return false;
@@ -635,6 +652,27 @@ bool PlainModel::record_moe(const GBlock& b, int64_t ml, int T, uint32_t& ring, 
     k::f32_gemv_fp32_mmvf_multi(hn_, N, b.router, rlog_, E, N, E, T, cs);
     const float scale = s.expert_weights_scale > 0 ? (float) s.expert_weights_scale : 1.0f;
     k::glm5_router_sigmoid(rlog_, b.router_b, T, (int) E, (int) K, s.expert_weights_norm, scale, ids_, w_, cs);
+    if (pregate_.enabled && ml >= 0 && ml < pregate_.moe_layers) {
+        // XeMaya experiment (expert-pregate): this layer's actual experts (the same selection again, into the mapped
+        // buffer), and the guesses for the next MoE layer: its router and selection bias on this layer's FFN input
+        using Stats = PregateStats;
+        const size_t rows_per_layer = (size_t) opt_.max_t;
+        k::glm5_router_sigmoid(rlog_, b.router_b, T, (int) E, (int) K, s.expert_weights_norm, scale,
+                               pregate_.actual_device + (size_t) ml * rows_per_layer * K, w_, cs);
+        const int64_t next_layer = s.n_dense_lead + ml + 1;
+        if (ml + 1 < pregate_.moe_layers && next_layer < (int64_t) gblocks_.size()) {
+            const GBlock& next_block = gblocks_[(size_t) next_layer];
+            k::f32_gemv_fp32_mmvf_multi(hn_, N, next_block.router, pregate_.scratch_logits, E, N, E, T, cs);
+            int32_t* next_layer_guesses = pregate_.guesses_device + (size_t) (ml + 1) * rows_per_layer * Stats::kGuessesPerRow;
+            // the three lists, each [T][size], one after another in the row block of T * kGuessesPerRow
+            int list_offset = 0;
+            for (int guess_size : Stats::kGuessSizes) {
+                k::glm5_router_sigmoid(pregate_.scratch_logits, next_block.router_b, T, (int) E, guess_size, false, 1.0f,
+                                       next_layer_guesses + (size_t) list_offset * T, pregate_.scratch_weights, cs);
+                list_offset += guess_size;
+            }
+        }
+    }
     moe_publish(ring, T, cs);
     {   // the shared expert while the host serves: gate / up from hn_'s q8_1, the clamp, down
         const int FW = b.ffn_gate.n_out;

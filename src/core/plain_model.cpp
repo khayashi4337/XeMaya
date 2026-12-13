@@ -99,7 +99,43 @@ k::QsaShapes attn_shapes(const ModelSpec& s, int64_t n_head_kv) {
 
 PlainModel::PlainModel() = default;
 
+void PlainModel::pregate_count(int rows) {
+    using Stats = PregateStats;
+    const int64_t K = spec_.n_expert_used;
+    const size_t rows_per_layer = (size_t) opt_.max_t;
+    // layer ml's guesses were written by layer ml - 1, for the trunk's layers that have a block after them
+    for (int64_t ml = 1; ml < pregate_.moe_layers && spec_.n_dense_lead + ml < (int64_t) gblocks_.size(); ++ml) {
+        const int32_t* layer_guesses = pregate_.guesses_host + (size_t) ml * rows_per_layer * Stats::kGuessesPerRow;
+        const int32_t* layer_actual = pregate_.actual_host + (size_t) ml * rows_per_layer * (size_t) K;
+        for (int row = 0; row < rows; ++row) {
+            const int32_t* row_actual = layer_actual + (size_t) row * (size_t) K;
+            int list_offset = 0;
+            for (int list = 0; list < 3; ++list) {
+                const int guess_size = Stats::kGuessSizes[list];
+                const int32_t* row_guesses = layer_guesses + (size_t) list_offset * rows + (size_t) row * guess_size;
+                for (int64_t chosen = 0; chosen < K; ++chosen)
+                    if (std::find(row_guesses, row_guesses + guess_size, row_actual[chosen]) != row_guesses + guess_size)
+                        ++pregate_.found[list];
+                list_offset += guess_size;
+            }
+            pregate_.actual_count += K;
+        }
+    }
+}
+
+void PlainModel::pregate_report() const {
+    if (!pregate_.enabled || pregate_.actual_count == 0) return;
+    std::fprintf(stderr, "strata plain: STRATA_PREGATE_STATS: of %lld actual experts, the next layer's router one layer "
+                         "early held %.1f%% in its top 8, %.1f%% in its top 16, %.1f%% in its top 32\n",
+                 (long long) pregate_.actual_count, 100.0 * pregate_.found[0] / pregate_.actual_count,
+                 100.0 * pregate_.found[1] / pregate_.actual_count, 100.0 * pregate_.found[2] / pregate_.actual_count);
+}
+
 PlainModel::~PlainModel() {
+    pregate_report();
+    if (pregate_.guesses_host != nullptr) strata::gpu::free(pregate_.guesses_host);
+    if (pregate_.actual_host != nullptr) strata::gpu::free(pregate_.actual_host);
+    // (the scratch buffers are in allocs_, freed with the window's other buffers)
     d_eng_place_.reset();   // the Engram table's background read stops before its mapping goes
     next_.clear();   // the later stages read the root's experts and pool
     const OnDevice on(dev_);
@@ -3106,6 +3142,7 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
         return false;
     }
     const double win_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (pregate_.enabled) pregate_count(T);
     // one window of each to warm up, then 4 of each counted: the two differ by a tenth (above), and every window
     // timed in the slower form costs the decode (RX 9060 XT: 3 ms each, 20 windows were 1% of 128 tokens)
     if (timing) {

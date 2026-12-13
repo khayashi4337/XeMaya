@@ -722,6 +722,29 @@ private:
     };
     bool glm_ = false;
     std::vector<GBlock> gblocks_;
+    /// XeMaya experiment (expert-pregate): STRATA_PREGATE_STATS=1 measures how well the next MoE layer's experts can
+    /// be guessed one layer early, by applying the next layer's router to this layer's FFN input (hn_).  Each MoE
+    /// layer writes its guesses for the next layer (the top 8, 16 and 32 by the router's selection score) and its own
+    /// actual experts into host-mapped buffers; after each window the host counts how many of the actual experts
+    /// were among the guesses, and prints the shares at the end (record_moe, pregate_count, pregate_report).
+    struct PregateStats {
+        static constexpr int kGuessSizes[3] = {8, 16, 32};   ///< the candidate counts compared
+        static constexpr int kGuessesPerRow = 8 + 16 + 32;  ///< a row's guesses: the three lists one after another
+        bool enabled = false;
+        int64_t moe_layers = 0;                  ///< MoE layers with a slot (the trunk's; the MTP layer not guessed)
+        int32_t* guesses_host = nullptr;         ///< [MoE layer][row][kGuessesPerRow], written by the GPU
+        int32_t* guesses_device = nullptr;       ///< the same memory as the device sees it
+        int32_t* actual_host = nullptr;          ///< [MoE layer][row][n_expert_used], written by the GPU
+        int32_t* actual_device = nullptr;
+        float* scratch_logits = nullptr;         ///< device [max_t][n_expert]: the next router's logits
+        float* scratch_weights = nullptr;        ///< device [max_t][32]: the guesses' weights (not used)
+        int64_t found[3] = {0, 0, 0};            ///< actual experts that were among the guesses, per list size
+        int64_t actual_count = 0;                ///< actual experts compared
+    } pregate_;
+    /// Count, after a window of `rows` rows has finished, the actual experts the guesses held (pregate_).
+    void pregate_count(int rows);
+    /// Print pregate_'s shares to stderr (at the end of the run).
+    void pregate_report() const;
     GBlock gmtp_;                             ///< GLM's MTP layer (has_mtp_): a DSA block of one stream
     bool load_glm5(std::string& err);
     /// `mtp`: the MTP layer's block, without the mHC mixes
