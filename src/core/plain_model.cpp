@@ -99,6 +99,124 @@ k::QsaShapes attn_shapes(const ModelSpec& s, int64_t n_head_kv) {
 
 PlainModel::PlainModel() = default;
 
+std::vector<int32_t> PlainModel::pregate_ranked_guesses(int64_t ml, int input, int rows) const {
+    using Stats = PregateStats;
+    std::vector<int32_t> candidates;
+    if (!pregate_.enabled || ml < 1 || ml >= pregate_.moe_layers) return candidates;
+    const int64_t E = spec_.n_expert;
+    const size_t rows_per_layer = (size_t) opt_.max_t;
+    const int32_t* lists = pregate_.guesses_host +
+                           ((size_t) ml * Stats::kInputs + (size_t) input) * rows_per_layer * Stats::kGuessesPerInput;
+    std::vector<int> guess_rank((size_t) E, 0);
+    for (int row = 0; row < rows; ++row) {
+        const int32_t* top_8 = lists + (size_t) row * Stats::kGuessSizes[0];
+        const int32_t* top_16 = lists + (size_t) Stats::kGuessSizes[0] * rows + (size_t) row * Stats::kGuessSizes[1];
+        // (an id out of range would be a stale or torn read: skipped)
+        for (int index = 0; index < Stats::kGuessSizes[0]; ++index)
+            if (top_8[index] >= 0 && top_8[index] < E) guess_rank[(size_t) top_8[index]] += 2;
+        for (int index = 0; index < Stats::kGuessSizes[1]; ++index)
+            if (top_16[index] >= 0 && top_16[index] < E) guess_rank[(size_t) top_16[index]] += 1;
+    }
+    for (int32_t expert = 0; expert < (int32_t) E; ++expert)
+        if (guess_rank[(size_t) expert] > 0 && res_[(size_t) (ml * E + expert)] < 0) candidates.push_back(expert);
+    std::stable_sort(candidates.begin(), candidates.end(), [&](int32_t left, int32_t right) {
+        return guess_rank[(size_t) left] > guess_rank[(size_t) right];
+    });
+    return candidates;
+}
+
+const void* PlainModel::guess_copy_source(int64_t ml, int32_t expert, size_t blob_bytes) const {
+    const uint8_t* blob = src_->blob(ml, expert);
+    if (blob != nullptr &&
+        (strata::gpu::kernels_read_host(blob) || (dev_ >= 0 && src_->copy_registered(dev_, blob, blob_bytes))))
+        return blob;
+    // the same RAM as the GPU addresses it (the PCIe share's alias of the pinned RAM copy), where the host pointer
+    // is not one this GPU's copies take
+    return src_->device_alias(ml, expert);
+}
+
+bool PlainModel::guess_start(int64_t ml, int rows, std::string& err) {
+    const int64_t next = ml + 1;
+    if (guess_.per_layer == 0 || next >= pregate_.moe_layers || spec_.n_dense_lead + next >= (int64_t) gblocks_.size() ||
+        guess_.slots[(size_t) next].empty())
+        return true;
+    const std::vector<int32_t> guesses = pregate_ranked_guesses(next, 0, rows);
+    const size_t blob_bytes = (size_t) k::cpu::expert_layout().blob_bytes(next);
+    auto& copies = guess_.copies[(size_t) next];
+    auto slot_holding = [&](int32_t expert) {
+        for (size_t index = 0; index < copies.size(); ++index)
+            if (copies[index].expert == expert) return (int) index;
+        return -1;
+    };
+    // the experts wanted: the best guesses that are in a guess slot already, or can be copied from pinned RAM the
+    // GPU's copy engine reads (as the adaptive tier's async copies; never a file read on this thread)
+    std::vector<int32_t> wanted;
+    for (size_t index = 0; index < guesses.size() && wanted.size() < copies.size(); ++index) {
+        const int32_t expert = guesses[index];
+        if (slot_holding(expert) >= 0) { wanted.push_back(expert); continue; }
+        // (a diagnostic while the experiment runs: why a guess could not be copied, counted by reason)
+        static int64_t not_pinned = 0, transient = 0, not_readable = 0;  // NOLINT (diagnostic)
+        static const bool explain = std::getenv("STRATA_GUESS_EXPLAIN") != nullptr;
+        if (!src_->pinned(next, expert)) { ++not_pinned; }
+        else if (src_->transient(next, expert)) { ++transient; }
+        else {
+            if (guess_copy_source(next, expert, blob_bytes) != nullptr)
+                wanted.push_back(expert);
+            else
+                ++not_readable;
+        }
+        if (explain && (not_pinned + transient + not_readable) % 2000 == 1)
+            std::fprintf(stderr, "strata plain: guess slots skipped: not pinned %lld, transient %lld, not readable %lld\n",
+                         (long long) not_pinned, (long long) transient, (long long) not_readable);
+    }
+    // a slot whose expert is not wanted takes a wanted expert no slot holds
+    std::vector<char> slot_kept(copies.size(), 0);
+    for (int32_t expert : wanted)
+        if (const int index = slot_holding(expert); index >= 0) slot_kept[(size_t) index] = 1;
+    size_t free_index = 0;
+    for (int32_t expert : wanted) {
+        if (slot_holding(expert) >= 0) continue;
+        while (free_index < copies.size() && slot_kept[free_index]) ++free_index;
+        if (free_index >= copies.size()) break;
+        auto& copy = copies[free_index];
+        slot_kept[free_index] = 1;
+        if (!strata::gpu::copy_async_after(cache_.device_slot(copy.slot), guess_copy_source(next, expert, blob_bytes), blob_bytes,
+                                           guess_.stream, nullptr, copy.landed)) {
+            err = std::string("plain model: a guess slot's copy: ") + strata::gpu::last_error();
+            return false;
+        }
+        copy.expert = expert;
+        ++guess_.sent;
+    }
+    return true;
+}
+
+void PlainModel::guess_overlay(int64_t ml, const int32_t* ids, int64_t entries, std::vector<int32_t>& overlaid) {
+    overlaid.clear();
+    if (guess_.per_layer == 0 || ml < 0 || ml >= (int64_t) guess_.copies.size()) return;
+    const int64_t E = spec_.n_expert;
+    for (const auto& copy : guess_.copies[(size_t) ml]) {
+        if (copy.expert < 0 || res_[(size_t) (ml * E + copy.expert)] >= 0) continue;
+        bool used = false;
+        for (int64_t entry = 0; entry < entries; ++entry) used = used || ids[entry] == copy.expert;
+        if (!used) continue;   // only the experts the window routes to need a slot in its plan
+        if (!strata::gpu::event_query(copy.landed)) continue;   // not landed: the CPU computes it, as before
+        res_[(size_t) (ml * E + copy.expert)] = copy.slot;
+        overlaid.push_back(copy.expert);
+        ++guess_.landed_in_time;
+        ++guess_.used;
+        for (int64_t entry = 0; entry < entries; ++entry) guess_.entries_served += ids[entry] == copy.expert;
+    }
+}
+
+void PlainModel::guess_report() const {
+    if (guess_.per_layer == 0) return;
+    std::fprintf(stderr, "strata plain: STRATA_GUESS_SLOTS=%d: %lld copies started, %lld used in time (%.1f%%), "
+                         "%lld routed entries served from the guess slots\n",
+                 guess_.per_layer, (long long) guess_.sent, (long long) guess_.used,
+                 guess_.sent ? 100.0 * guess_.used / guess_.sent : 0.0, (long long) guess_.entries_served);
+}
+
 void PlainModel::pregate_count(int rows) {
     using Stats = PregateStats;
     const int64_t K = spec_.n_expert_used;
@@ -134,26 +252,8 @@ void PlainModel::pregate_count(int rows) {
                 const int32_t expert = layer_actual[(size_t) row * (size_t) K + (size_t) chosen];
                 if (!in_vram(expert)) used_on_cpu[(size_t) expert] = 1;
             }
-        // an input's guesses not in VRAM, best first
-        auto ranked_guesses = [&](int input) {
-            const int32_t* lists = pregate_.guesses_host +
-                                   ((size_t) ml * Stats::kInputs + (size_t) input) * rows_per_layer * Stats::kGuessesPerInput;
-            std::vector<int> guess_rank((size_t) E, 0);
-            for (int row = 0; row < rows; ++row) {
-                const int32_t* top_8 = lists + (size_t) row * Stats::kGuessSizes[0];
-                const int32_t* top_16 = lists + (size_t) Stats::kGuessSizes[0] * rows + (size_t) row * Stats::kGuessSizes[1];
-                for (int index = 0; index < Stats::kGuessSizes[0]; ++index) guess_rank[(size_t) top_8[index]] += 2;
-                for (int index = 0; index < Stats::kGuessSizes[1]; ++index) guess_rank[(size_t) top_16[index]] += 1;
-            }
-            std::vector<int32_t> candidates;
-            for (int32_t expert = 0; expert < (int32_t) E; ++expert)
-                if (guess_rank[(size_t) expert] > 0 && !in_vram(expert)) candidates.push_back(expert);
-            std::stable_sort(candidates.begin(), candidates.end(), [&](int32_t left, int32_t right) {
-                return guess_rank[(size_t) left] > guess_rank[(size_t) right];
-            });
-            return candidates;
-        };
-        const std::vector<int32_t> one_ahead_guesses = ranked_guesses(0), two_ahead_guesses = ranked_guesses(1);
+        const std::vector<int32_t> one_ahead_guesses = pregate_ranked_guesses(ml, 0, rows),
+                                   two_ahead_guesses = pregate_ranked_guesses(ml, 1, rows);
         for (int32_t expert = 0; expert < (int32_t) E; ++expert) pregate_.cpu_experts += used_on_cpu[(size_t) expert];
         for (int plan = 0; plan < 6; ++plan) {
             std::vector<char> sent((size_t) E, 0);
@@ -174,7 +274,7 @@ void PlainModel::pregate_count(int rows) {
 }
 
 void PlainModel::pregate_report() const {
-    if (!pregate_.enabled || pregate_.actual_count == 0) return;
+    if (!pregate_.enabled || !pregate_.counting || pregate_.actual_count == 0) return;
     static const char* const input_names[PregateStats::kInputs] = {
         "this layer's input (one layer early)", "the layer before's input (two layers early)",
         "2 x this - before (the change carried on)", "the mean of the two"};
@@ -199,6 +299,10 @@ void PlainModel::pregate_report() const {
 
 PlainModel::~PlainModel() {
     pregate_report();
+    guess_report();
+    if (guess_.stream != nullptr) strata::gpu::stream_sync(guess_.stream);
+    for (auto& layer_copies : guess_.copies)
+        for (auto& copy : layer_copies) strata::gpu::event_destroy(copy.landed);
     if (pregate_.guesses_host != nullptr) strata::gpu::free(pregate_.guesses_host);
     if (pregate_.actual_host != nullptr) strata::gpu::free(pregate_.actual_host);
     // (the scratch buffers are in allocs_, freed with the window's other buffers)
@@ -1596,6 +1700,30 @@ bool PlainModel::open_experts(std::string& err) {
                 slot_bytes.push_back((int64_t) lay.bytes[(size_t) l]);
             }
     for (auto& f : free_) std::reverse(f.begin(), f.end());   // taken from the back: the lowest slot first
+    // XeMaya experiment (guess-slots): STRATA_GUESS_SLOTS=N keeps each MoE layer's lowest N slots out of the tier
+    // (the lowest, so prompt_borrow's last slots stay as they are)
+    if (const char* guess_setting = std::getenv("STRATA_GUESS_SLOTS");
+        guess_setting != nullptr && std::atoi(guess_setting) > 0 && !direct_ && !opt_.vram_elastic) {
+        guess_.per_layer = std::atoi(guess_setting);
+        guess_.slots.assign((size_t) L, {});
+        guess_.copies.assign((size_t) L, {});
+        for (int64_t l : moe_local_) {
+            auto& f = free_[(size_t) l];
+            for (int index = 0; index < guess_.per_layer && !f.empty(); ++index) {
+                guess_.slots[(size_t) l].push_back(f.back());
+                GuessSlots::Copy copy;
+                copy.slot = f.back();
+                if (!strata::gpu::event_create(&copy.landed)) {
+                    err = "plain model: a guess slot's event";
+                    return false;
+                }
+                guess_.copies[(size_t) l].push_back(copy);
+                f.pop_back();
+            }
+        }
+        std::fprintf(stderr, "strata plain: STRATA_GUESS_SLOTS: %d slots of each MoE layer kept for guesses\n",
+                     guess_.per_layer);
+    }
     cache_.set_max_piece(max_alloc_bytes());   // in pieces where the tier passes the device's largest allocation
     if (opt_.vram_elastic) {   // #533: in segments, as generate.cpp's cache; one GPU only (a split has a tier per GPU)
         const char* why = !(first() && last()) ? "a layer split has a tier per GPU"
@@ -1666,6 +1794,10 @@ bool PlainModel::open_experts(std::string& err) {
     if (in_ram_ && root_ == this) pinned_split();
     // the adaptive tier's copy stream: its rounds bring experts in beside the windows (adapt)
     swap_cs_ = strata::gpu::stream_create();
+    if (guess_.per_layer > 0 && (guess_.stream = strata::gpu::stream_create()) == nullptr) {
+        err = "plain model: the guess slots' copy stream";
+        return false;
+    }
     if (swap_cs_ == nullptr || !strata::gpu::event_create(&swap_ev_)) {
         err = "plain model: the adaptive tier's copy stream";
         return false;
@@ -2618,7 +2750,19 @@ void PlainModel::pool_fn(void* user, const float* x_f, const int32_t* ids, int64
         if (ids[i] >= 0 && ids[i] < E) m->heat_[(size_t) (layer * E + ids[i])] += 1.0;
     m->dump_routes(layer, ids, n_tok, k);
     m->disp_.layers = layer;
+    // XeMaya experiment (guess-slots): the next layer's copies start now, beside this layer's work; this layer's
+    // landed copies count as resident for its plan only
+    std::vector<int32_t> overlaid;
+    if (m->guess_.per_layer > 0) {
+        std::string guess_error;
+        if (!m->guess_start(layer, (int) n_tok, guess_error)) {
+            std::fprintf(stderr, "strata plain: %s; the guess slots are off\n", guess_error.c_str());
+            m->guess_.per_layer = 0;
+        }
+        m->guess_overlay(layer, ids, n_tok * k, overlaid);
+    }
     expert_pool_dispatch_multi(m->disp_, x_f, ids, n_tok, k, out);
+    for (int32_t expert : overlaid) m->res_[(size_t) (layer * E + expert)] = -1;
 }
 
 // XeMaya: a window's attention for MiniMax-M3 (llama.cpp's minimax-m3.cpp): in a block that routes, the indexer's
@@ -3208,7 +3352,7 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
         return false;
     }
     const double win_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (pregate_.enabled) pregate_count(T);
+    if (pregate_.enabled && pregate_.counting) pregate_count(T);
     // one window of each to warm up, then 4 of each counted: the two differ by a tenth (above), and every window
     // timed in the slower form costs the decode (RX 9060 XT: 3 ms each, 20 windows were 1% of 128 tokens)
     if (timing) {

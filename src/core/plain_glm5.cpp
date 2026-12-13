@@ -394,7 +394,11 @@ bool PlainModel::load_glm5(std::string& err) {
     xq_ = g_xq_;   // the head's q8_1 rows (head_logits)
     // XeMaya experiment (expert-pregate): the guesses' and the actual experts' buffers, mapped so the host reads them
     // after each window (PregateStats)
-    if (const char* pregate_setting = std::getenv("STRATA_PREGATE_STATS"); pregate_setting && pregate_setting[0] == '1') {
+    // (STRATA_GUESS_SLOTS alone: the guesses the guess slots need and no counting, PregateStats::counting)
+    const char* pregate_setting = std::getenv("STRATA_PREGATE_STATS");
+    const char* guess_slots_setting = std::getenv("STRATA_GUESS_SLOTS");
+    const bool pregate_counting = pregate_setting != nullptr && pregate_setting[0] == '1';
+    if (pregate_counting || (guess_slots_setting != nullptr && std::atoi(guess_slots_setting) > 0)) {
         using Stats = PregateStats;
         const uint64_t moe_layers = (uint64_t) std::max<int64_t>(0, s.n_layer - s.n_dense_lead);
         const uint64_t guess_bytes = moe_layers * Stats::kInputs * T * Stats::kGuessesPerInput * 4;
@@ -409,7 +413,9 @@ bool PlainModel::load_glm5(std::string& err) {
         }
         pregate_.moe_layers = (int64_t) moe_layers;
         pregate_.enabled = true;
-        std::fprintf(stderr, "strata plain: STRATA_PREGATE_STATS: guessing each MoE layer's experts one layer early\n");
+        pregate_.counting = pregate_counting;
+        std::fprintf(stderr, "strata plain: guessing each MoE layer's experts one layer early%s\n",
+                     pregate_counting ? " (STRATA_PREGATE_STATS: counted)" : "");
     }
     if (!strata::gpu::stream_sync(cs_)) { err = "plain model: the uploads failed"; return false; }
     setup_int2();   // before the expert tier takes what VRAM is left
@@ -659,8 +665,9 @@ bool PlainModel::record_moe(const GBlock& b, int64_t ml, int T, uint32_t& ring, 
         // buffer), and the guesses for the next MoE layer: its router and selection bias on this layer's FFN input
         using Stats = PregateStats;
         const size_t rows_per_layer = (size_t) opt_.max_t;
-        k::glm5_router_sigmoid(rlog_, b.router_b, T, (int) E, (int) K, s.expert_weights_norm, scale,
-                               pregate_.actual_device + (size_t) ml * rows_per_layer * K, w_, cs);
+        if (pregate_.counting)
+            k::glm5_router_sigmoid(rlog_, b.router_b, T, (int) E, (int) K, s.expert_weights_norm, scale,
+                                   pregate_.actual_device + (size_t) ml * rows_per_layer * K, w_, cs);
         const int64_t next_layer = s.n_dense_lead + ml + 1;
         const int64_t input_floats = (int64_t) T * N;
         if (ml + 1 < pregate_.moe_layers && next_layer < (int64_t) gblocks_.size()) {
@@ -673,13 +680,15 @@ bool PlainModel::record_moe(const GBlock& b, int64_t ml, int T, uint32_t& ring, 
                                      Stats::kGuessesPerInput;
                 int list_offset = 0;
                 for (int guess_size : Stats::kGuessSizes) {
+                    // without the counting only the lists the guess slots rank by (the top 8 and 16)
+                    if (!pregate_.counting && guess_size > Stats::kGuessSizes[1]) break;
                     k::glm5_router_sigmoid(pregate_.scratch_logits, next_block.router_b, T, (int) E, guess_size, false,
                                            1.0f, lists + (size_t) list_offset * T, pregate_.scratch_weights, cs);
                     list_offset += guess_size;
                 }
             };
             guess_from(hn_, 0);
-            if (ml >= 1) {   // the layer before's input is this window's (written by the MoE layer before)
+            if (pregate_.counting && ml >= 1) {   // the layer before's input is this window's (written by the MoE layer before)
                 guess_from(pregate_.previous_input, 1);
                 // 2 * this - before: the change from the layer before's input, one step further
                 k::copy_from_mapped(pregate_.combined_input, pregate_.previous_input, input_floats, cs);
@@ -694,7 +703,7 @@ bool PlainModel::record_moe(const GBlock& b, int64_t ml, int T, uint32_t& ring, 
                 guess_from(pregate_.combined_input, 3);
             }
         }
-        k::copy_from_mapped(pregate_.previous_input, hn_, input_floats, cs);
+        if (pregate_.counting) k::copy_from_mapped(pregate_.previous_input, hn_, input_floats, cs);
     }
     moe_publish(ring, T, cs);
     {   // the shared expert while the host serves: gate / up from hn_'s q8_1, the clamp, down

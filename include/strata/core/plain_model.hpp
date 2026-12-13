@@ -737,7 +737,10 @@ private:
         static constexpr int kInputs = 4;
         static constexpr int kGuessSizes[3] = {8, 16, 32};   ///< the candidate counts compared
         static constexpr int kGuessesPerInput = 8 + 16 + 32; ///< an input's guesses for a row: the three lists
-        bool enabled = false;
+        bool enabled = false;                    ///< the guesses are made (STRATA_PREGATE_STATS=1 or STRATA_GUESS_SLOTS)
+        /// STRATA_PREGATE_STATS=1: every input, the actual experts and the counts; without it (the guess slots
+        /// alone) only input 0's top 8 and 16, nothing counted
+        bool counting = false;
         int64_t moe_layers = 0;                  ///< MoE layers with a slot (the trunk's; the MTP layer not guessed)
         int32_t* guesses_host = nullptr;         ///< [MoE layer][input][list block of rows], written by the GPU
         int32_t* guesses_device = nullptr;       ///< the same memory as the device sees it
@@ -761,9 +764,61 @@ private:
         int64_t slot_sent[6] = {};               ///< experts the plan sent (at most its slots)
         int64_t layer_windows = 0;               ///< (layer, window) pairs counted
     } pregate_;
-    /// Count, after a window of `rows` rows has finished, the actual experts the guesses held (pregate_).
+    /// Rank the guesses made for one MoE layer, keeping only the experts that are not in VRAM.
+    ///   ml     the MoE layer guessed for (0 is the first MoE layer); its guesses were made by layer ml - 1
+    ///   input  which input the guesses came from (PregateStats: 0 one layer early, 1 two layers early, ...)
+    ///   rows   the rows (tokens) of the current window; the guess lists are laid out by this count
+    /// Returns the expert numbers, best first: 2 points for each row whose top 8 held the expert, 1 for each row
+    /// whose top 16 did (ties: the lower number).  Empty when pregate_ is off or `ml` has no guesses (ml < 1).
+    std::vector<int32_t> pregate_ranked_guesses(int64_t ml, int input, int rows) const;
+    /// After a window has finished, add to pregate_'s counts how many actual experts the guesses held.
+    ///   rows  the rows (tokens) of the window that just finished
+    /// Returns nothing; the counts are printed by pregate_report.
     void pregate_count(int rows);
-    /// Print pregate_'s shares to stderr (at the end of the run).
+    /// XeMaya experiment (guess-slots): STRATA_GUESS_SLOTS=N (with STRATA_PREGATE_STATS=1) keeps N VRAM slots of
+    /// each MoE layer out of the tier.  When the host serves MoE layer ml, it copies the best N guesses for layer
+    /// ml + 1 that are not in VRAM (pregate_'s input 0) into that layer's guess slots, on a stream of their own;
+    /// when it serves layer ml + 1, the copies that have landed count as resident for that layer's plan only (res_
+    /// set before the dispatch and cleared after it), so the GPU computes those experts and the CPU does not.  A
+    /// copy that has not landed changes nothing.  (guess_start, guess_overlay, guess_report)
+    struct GuessSlots {
+        int per_layer = 0;                                  ///< N; 0: off
+        std::vector<std::vector<int32_t>> slots;            ///< [MoE layer] the layer's guess slots
+        /// a copy started: the expert, the slot it goes to and the event its copy records
+        struct Copy { int32_t expert = -1, slot = -1; strata::gpu::Event* landed = nullptr; };
+        std::vector<std::vector<Copy>> copies;              ///< [MoE layer][guess slot] the latest copy into it
+        strata::gpu::Stream stream = nullptr;               ///< the copies' stream
+        int64_t sent = 0;               ///< copies started
+        int64_t landed_in_time = 0;     ///< copies that had landed when their layer was served
+        int64_t used = 0;               ///< of those, experts the layer's window used
+        int64_t entries_served = 0;     ///< routed entries (row, expert) the guess slots served
+    } guess_;
+    /// Start copying the best guesses for the next MoE layer into that layer's guess slots (guess_).  Called by
+    /// the host while it serves MoE layer `ml`, before the layer's dispatch, so the copies run beside its work.
+    ///   ml    the MoE layer being served; the copies are for layer ml + 1
+    ///   rows  the rows (tokens) of the current window (for reading the guess lists)
+    ///   err   set to the reason when a copy cannot be queued
+    /// Returns false only when a copy failed to queue (err says why); true otherwise, also when nothing was sent
+    /// (the slots off, no next layer in this stage, or no guess that can be copied).
+    bool guess_start(int64_t ml, int rows, std::string& err);
+    /// Where a guess slot's copy of an expert can be read from by this GPU's copy engine.
+    ///   ml          the MoE layer of the expert
+    ///   expert      the expert's number in that layer
+    ///   blob_bytes  the expert's size in bytes (the layer's blob)
+    /// Returns the host pointer when the GPU's copies take it (host USM of this GPU, or registered on it), else the
+    /// GPU's alias of the same pinned RAM (device_alias), else nullptr (the expert cannot be copied: the CPU keeps it).
+    const void* guess_copy_source(int64_t ml, int32_t expert, size_t blob_bytes) const;
+    /// Make the guess slots of MoE layer `ml` whose copies have landed count as resident for this layer's plan:
+    /// writes their slot numbers into res_.  The caller clears those res_ entries again after the dispatch.
+    ///   ml        the MoE layer being served
+    ///   ids       the layer's routed experts for the window, `entries` of them (rows x experts a row)
+    ///   entries   how many ids there are
+    ///   overlaid  filled with the experts marked resident (cleared first), so the caller can undo them
+    /// Returns nothing.  A copy that has not landed, or an expert the window does not use, is left out.
+    void guess_overlay(int64_t ml, const int32_t* ids, int64_t entries, std::vector<int32_t>& overlaid);
+    /// Print guess_'s counts to stderr (called at the end of the run).  No arguments; returns nothing.
+    void guess_report() const;
+    /// Print pregate_'s shares to stderr (called at the end of the run).  No arguments; returns nothing.
     void pregate_report() const;
     GBlock gmtp_;                             ///< GLM's MTP layer (has_mtp_): a DSA block of one stream
     bool load_glm5(std::string& err);
