@@ -248,6 +248,42 @@ void glm5_kda_conv(const float* x, float* state, const float* w, float* y, int64
     sync_if_needed(stream, event, "glm5_kda_conv");
 }
 
+void glm5_kda_conv3(const float* x_q, const float* x_k, const float* x_v, float* state, const float* w_q,
+                    const float* w_k, const float* w_v, float* y_q, float* y_k, float* y_v, int64_t n_channels,
+                    int64_t n_tokens, float* const* snaps, int n_snaps, void* stream) {
+    constexpr int K = 4;
+    if (n_tokens <= 0 || n_channels <= 0) return;
+    if (n_snaps < 0 || n_snaps > kGlm5MaxSnaps || (n_snaps > 0 && n_snaps >= n_tokens))
+        throw core::DeviceError("glm5_kda_conv3: 0 <= n_snaps < n_tokens and n_snaps <= kGlm5MaxSnaps");
+    struct Snapshots { float* buffers[kGlm5MaxSnaps]; };   // passed to the kernel by value
+    Snapshots snapshots{};
+    for (int t = 0; t < n_snaps; ++t) snapshots.buffers[t] = snaps[t];
+    const int64_t C = n_channels, T = n_tokens;
+    // a work-item a channel of one projection (q's channels, then k's, then v's), the tokens in order
+    const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) (3 * C)), [=](sycl::id<1> id) {
+        const int64_t channel_of_all = (int64_t) id[0];
+        const int64_t projection = channel_of_all / C, c = channel_of_all % C;
+        const float* x = projection == 0 ? x_q : projection == 1 ? x_k : x_v;
+        const float* w = projection == 0 ? w_q : projection == 1 ? w_k : w_v;
+        float* y = projection == 0 ? y_q : projection == 1 ? y_k : y_v;
+        const int64_t state_at = channel_of_all * (K - 1);   // [3][C][3]: projection * C * 3 + c * 3
+        float win[K];
+        for (int j = 0; j < K - 1; ++j) win[j] = state[state_at + j];
+        const float* wc = w + c * K;
+        for (int64_t t = 0; t < T; ++t) {
+            win[K - 1] = x[t * C + c];
+            float sum = 0.0f;
+            for (int j = 0; j < K; ++j) sum += win[j] * wc[j];
+            y[t * C + c] = sum / (1.0f + sycl::exp(-sum));
+            for (int j = 0; j < K - 1; ++j) win[j] = win[j + 1];
+            if (t < n_snaps)
+                for (int j = 0; j < K - 1; ++j) snapshots.buffers[t][state_at + j] = win[j];
+        }
+        for (int j = 0; j < K - 1; ++j) state[state_at + j] = win[j];
+    });
+    sync_if_needed(stream, event, "glm5_kda_conv3");
+}
+
 void glm5_l2_heads(float* x, int64_t n_heads, float eps, int64_t n_tokens, void* stream) {
     constexpr int S = 128;
     if (n_tokens <= 0 || n_heads <= 0) return;

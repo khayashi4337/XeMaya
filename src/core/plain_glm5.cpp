@@ -42,6 +42,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -51,6 +52,15 @@
 
 namespace strata::core {
 namespace {
+// XeMaya (b60-heads): whether the KDA layers run glm5_kda_conv3 (STRATA_KDA_CONV3=0 turns it off, for measuring).
+// Returns true unless turned off.
+bool kda_conv3_on() {
+    static const bool on = [] {
+        const char* text = std::getenv("STRATA_KDA_CONV3");
+        return text == nullptr || text[0] != '0';
+    }();
+    return on;
+}
 
 namespace k = strata::kernels;
 
@@ -525,7 +535,12 @@ bool PlainModel::record_gblock(const GBlock& b, int64_t l, int T, uint32_t& ring
         // the states after rows 0 .. n_snaps - 1, for spec_step: the convolutions then go row by row, their history
         // copied after each of those rows
         const int n_snaps = std::min(T - 1, n_snap_);
-        if (n_snaps <= 0) {
+        if (kda_conv3_on()) {   // XeMaya (b60-heads): the three and their snapshots in one launch (the same bits)
+            float* conv_snaps[k::kGlm5MaxSnaps] = {};
+            for (int t = 0; t < std::max(n_snaps, 0); ++t) conv_snaps[t] = conv_snap_[(size_t) b.idx][(size_t) t];
+            k::glm5_kda_conv3(g_q_, g_k_, g_v_, conv, b.conv_q, b.conv_k, b.conv_v, g_qc_, g_kc_, g_vc_, C, T,
+                              conv_snaps, std::max(n_snaps, 0), cs);
+        } else if (n_snaps <= 0) {
             k::glm5_kda_conv(g_q_, conv, b.conv_q, g_qc_, C, T, true, cs);
             k::glm5_kda_conv(g_k_, conv + hist, b.conv_k, g_kc_, C, T, true, cs);
             k::glm5_kda_conv(g_v_, conv + 2 * hist, b.conv_v, g_vc_, C, T, true, cs);

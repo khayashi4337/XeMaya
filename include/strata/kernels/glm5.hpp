@@ -58,6 +58,16 @@ void glm5_kda_gate(const float* f, const float* dt_bias, const float* ssm_a, flo
 void glm5_kda_conv(const float* x, float* state, const float* w, float* y, int64_t n_channels, int64_t n_tokens,
                    bool update, void* stream);
 
+/// XeMaya (b60-heads): glm5_kda_conv of q, k and v at once (update on), and the states after tokens 0 .. n_snaps - 1
+/// written to snaps[t] as they are (the layout of `state`), in one launch where three a token and a copy a snapshot
+/// went before.  Each channel's arithmetic is glm5_kda_conv's, so every output is its bits.
+///   x_q, x_k, x_v / w_q, w_k, w_v / y_q, y_k, y_v   the three projections' inputs [T][C], weights [C][4], outputs
+///   state      [3][C][3]: q's history, then k's, then v's (the KDA layer's conv state)
+///   snaps      n_snaps (at most kGlm5MaxSnaps, below n_tokens) buffers of state's size, or n_snaps 0
+void glm5_kda_conv3(const float* x_q, const float* x_k, const float* x_v, float* state, const float* w_q,
+                    const float* w_k, const float* w_v, float* y_q, float* y_k, float* y_v, int64_t n_channels,
+                    int64_t n_tokens, float* const* snaps, int n_snaps, void* stream);
+
 /// x[t][h] /= max(|x[t][h]|, eps) in place (ggml_l2_norm per head; FLA's eps 1e-6).  x [T][H][S], S = 128.
 void glm5_l2_heads(float* x, int64_t n_heads, float eps, int64_t n_tokens, void* stream);
 
