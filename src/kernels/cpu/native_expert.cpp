@@ -50,7 +50,9 @@ bool native_experts_available() noexcept { return true; }
 // has checked what the CPU can run.  A function in a wide-ISA file may use that ISA anywhere in its body, so an
 // answer that is only a comparison must not come from one (#795).
 bool iq512_supported(int type) noexcept {
-    return type == 16 || type == 17 || type == 18 || type == 21 || type == 22;
+    // XeMaya (b60-cpu-iq1s): IQ1_S too; STRATA_NO_IQ1S512=1 keeps IQ1_S on the AVX-2 kernel (measuring)
+    static const bool iq1s = std::getenv("STRATA_NO_IQ1S512") == nullptr;
+    return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || (type == 19 && iq1s);
 }
 
 bool iq256_supported(int type) noexcept {

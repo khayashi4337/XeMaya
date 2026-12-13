@@ -156,6 +156,51 @@ template <> struct Fmt<21> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4]
     }
 };
 
+// XeMaya (b60-cpu-iq1s): IQ1_S, the AVX-2 kernel's decode (iq_avx2.cpp Fmt32<19>) on 64 values at once.  A value is
+// d (2 s + 1) (grid + delta), grid in {-1, 0, 1}, delta +-1/8: eight times it, 8 grid +- 1, is an odd byte of -9..9,
+// its magnitude the maddubs operand and its sign the mask.  Chunk j covers sub-blocks 2 j and 2 j + 1 (32 values
+// each, a scale and a delta sign each).  The integer sums are the AVX-2 kernel's; the float steps run on 16 lanes
+// instead of 8, so the last bits differ from it (GLM-5.3-Flash Maya-XS's IQ1_S/IQ2_XXS experts are not a canonical
+// layer: the CPU's rows were never the GPU's bits there).  Every token count takes the same steps (#152).
+template <> struct Fmt<19> {   // IQ1_S: d, qs[32] (8-bit grid indices), qh[8] u16 (4 x 3 high bits, scale, delta)
+    static constexpr int bytes = 50;
+    static constexpr float K = 0.125f;
+    /// Decode 64 values of one IQ1_S block.
+    ///   block       the 50-byte block
+    ///   chunk       which 64 values (0..3): sub-blocks 2 chunk and 2 chunk + 1
+    ///   magnitude   out: |8 grid +- 1| for the 64 values (the unsigned maddubs operand)
+    ///   negative    out: a bit per value, set where the weight is negative
+    ///   scales      out: each sub-block's 2 s + 1 on its int16 lanes (scales4's layout)
+    static inline void decode(const uint8_t* block, int chunk, __m512i& magnitude, __mmask64& negative, __m512i& scales) {
+        const int first = 2 * chunk, second = first + 1;
+        const uint8_t* qa = block + 2 + 4 * (ptrdiff_t) first;
+        const uint8_t* qb = block + 2 + 4 * (ptrdiff_t) second;
+        const uint32_t ha = u16(block + 34 + 2 * (ptrdiff_t) first), hb = u16(block + 34 + 2 * (ptrdiff_t) second);
+        // the four 11-bit grid indices of a sub-block in one step each (ggml-cpu's BMI2 form; an expert's gate+up, one
+        // token, one thread: 745 -> 645 us against the shifts and masks, Ryzen 7 9700X, native_expert_parity, 2026-12-14): its 4 index bytes into
+        // the low bytes of four 16-bit fields, its 4 x 3 high bits into bits 8-10 of them
+        constexpr uint64_t kLowBytes = 0x00FF00FF00FF00FFull, kHighBits = 0x0700070007000700ull;
+        const uint64_t indices_a = _pdep_u64(u32(qa), kLowBytes) | _pdep_u64(ha, kHighBits);
+        const uint64_t indices_b = _pdep_u64(u32(qb), kLowBytes) | _pdep_u64(hb, kHighBits);
+        auto index = [](uint64_t packed, int field) { return (size_t) ((packed >> (16 * field)) & 0xFFFFu); };
+        // (one AVX-512 gather of the eight words instead: 3 tokens 742 -> 959 us an expert's gate+up, one thread,
+        // Ryzen 7 9700X, native_expert_parity, 2026-12-14; not kept)
+        const __m512i grid = _mm512_set_epi64(
+            (long long) iq1s_grid[index(indices_b, 3)], (long long) iq1s_grid[index(indices_b, 2)],
+            (long long) iq1s_grid[index(indices_b, 1)], (long long) iq1s_grid[index(indices_b, 0)],
+            (long long) iq1s_grid[index(indices_a, 3)], (long long) iq1s_grid[index(indices_a, 2)],
+            (long long) iq1s_grid[index(indices_a, 1)], (long long) iq1s_grid[index(indices_a, 0)]);
+        const __m512i delta = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi8((ha & 0x8000) ? -1 : 1)),
+                                                 _mm256_set1_epi8((hb & 0x8000) ? -1 : 1), 1);
+        const __m512i twice = _mm512_add_epi8(grid, grid), four = _mm512_add_epi8(twice, twice);
+        const __m512i eight_plus_delta = _mm512_add_epi8(_mm512_add_epi8(four, four), delta);
+        magnitude = _mm512_abs_epi8(eight_plus_delta);
+        negative = _mm512_movepi8_mask(eight_plus_delta);
+        const int scale_a = 2 * (int) ((ha >> 12) & 7) + 1, scale_b = 2 * (int) ((hb >> 12) & 7) + 1;
+        scales = scales4(scale_a, scale_a, scale_b, scale_b);
+    }
+};
+
 template <int TY, int NT>
 inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     __m512 accf[NT];
@@ -253,6 +298,7 @@ void iq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
         case 16: gu_rows_nt<16>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 17: gu_rows_nt<17>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 18: gu_rows_nt<18>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 19: gu_rows_nt<19>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 21: gu_rows_nt<21>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 22: gu_rows_nt<22>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         default: break;
@@ -265,6 +311,7 @@ void iq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         case 16: dot_rows_nt<16>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 17: dot_rows_nt<17>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 18: dot_rows_nt<18>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 19: dot_rows_nt<19>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 21: dot_rows_nt<21>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 22: dot_rows_nt<22>(nt, w, row_bytes, n, act, out, r0, r1); break;
         default: break;
