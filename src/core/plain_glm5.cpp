@@ -416,6 +416,44 @@ bool PlainModel::reset_glm5(std::string& err) {
     return ok;
 }
 
+namespace {
+// XeMaya (b60-decode).  Purpose: run projections that all read the same quantized row (the q8_1 in
+// activations_q8_1), as few launches as the 16-lane kernels allow: each run of consecutive projections of one
+// type and width (up to 4) in one launch (b60_mmvq_group), which reads small matrices much faster than one
+// launch each; the results are one launch each's, bit for bit.
+// projections: {weights, output} pairs (weights: PlainModel::W); tokens: the columns (the window's tokens);
+// one_launch(weights, output): the engine's own call for a projection the group launch did not take.
+template<typename Projection, std::size_t COUNT, typename OneLaunch>
+void project_from_quantized_row(const Projection (&projections)[COUNT], const void* activations_q8_1, int tokens,
+                                strata::gpu::Stream stream, OneLaunch&& one_launch) {
+    constexpr int MAX_MATRICES_IN_A_LAUNCH = 4;   // b60_mmvq_group's limit
+    std::size_t first = 0;
+    while (first < COUNT) {
+        const auto& first_weights = *projections[first].first;
+        // the run of projections from `first` that share its type and width
+        std::size_t end = first + 1;
+        while (end < COUNT && end - first < MAX_MATRICES_IN_A_LAUNCH && projections[end].first->type == first_weights.type
+               && projections[end].first->n_in == first_weights.n_in)
+            ++end;
+        const void* run_weights[MAX_MATRICES_IN_A_LAUNCH];
+        float* run_outputs[MAX_MATRICES_IN_A_LAUNCH];
+        int run_rows[MAX_MATRICES_IN_A_LAUNCH];
+        for (std::size_t projection = first; projection < end; ++projection) {
+            run_weights[projection - first] = projections[projection].first->data;
+            run_outputs[projection - first] = projections[projection].second;
+            run_rows[projection - first] = projections[projection].first->n_out;
+        }
+        const bool run_launched = end - first > 1
+            && strata::kernels::b60_mmvq_group(first_weights.type, (int) (end - first), run_weights, run_outputs,
+                                               run_rows, activations_q8_1, first_weights.n_in, tokens, stream);
+        if (!run_launched)
+            for (std::size_t projection = first; projection < end; ++projection)
+                one_launch(*projections[projection].first, projections[projection].second);
+        first = end;
+    }
+}
+}  // namespace
+
 void PlainModel::gproj(const W& w, const float* x, float* y, int T, bool quantized, strata::gpu::Stream cs) {
     if (!quantized) k::native_quantize_q8_1(x, g_xq_, w.n_in, T, cs);
     k::native_mmvq(w.type, w.data, g_xq_, y, w.n_in, w.n_out, T, cs);
@@ -451,29 +489,12 @@ bool PlainModel::record_gblock(const GBlock& b, int64_t l, int T, uint32_t& ring
         const int64_t hist = C * (s.ssm_d_conv - 1);
         const std::pair<const W*, float*> from_row[] = {{&b.q, g_q_},   {&b.k, g_k_},   {&b.v, g_v_},
                                                         {&b.f_a, g_fa_}, {&b.g_a, g_ga_}, {&b.beta, g_beta_}};
-        // XeMaya (b60-decode): q, k and v (the first three of from_row) in one launch where the 16-lane kernels take
-        // them (one type and width; b60_mmvq.hpp), which reads them faster than one launch each; the results are
-        // the same bit for bit.  (b is this layer's weights, cs the stream the layer's work is queued on, T the
-        // tokens of the window: upstream's names in this function.)
-        const W& query_weights = b.q;
-        const W& key_weights = b.k;
-        const W& value_weights = b.v;
-        std::size_t first_projection_left = 0;   // the projections from_row still has to run, one launch each
-        if (query_weights.type == key_weights.type && query_weights.type == value_weights.type
-            && query_weights.n_in == key_weights.n_in && query_weights.n_in == value_weights.n_in) {
-            const void* qkv_weights[] = {query_weights.data, key_weights.data, value_weights.data};
-            float* qkv_outputs[] = {g_q_, g_k_, g_v_};
-            const int qkv_rows[] = {query_weights.n_out, key_weights.n_out, value_weights.n_out};
-            constexpr int QKV_MATRICES = 3;
-            const strata::gpu::Stream layer_stream = cs;
-            if (k::b60_mmvq_group(query_weights.type, QKV_MATRICES, qkv_weights, qkv_outputs, qkv_rows, g_xq_,
-                                  query_weights.n_in, T, layer_stream))
-                first_projection_left = QKV_MATRICES;
-        }
-        for (std::size_t projection = first_projection_left; projection < std::size(from_row); ++projection) {
-            const auto& [projection_weights, projection_output] = from_row[projection];
-            gproj(*projection_weights, hn_, projection_output, T, true, cs);
-        }
+        // XeMaya (b60-decode): q, k and v (one type and width) in one launch, the rest as they allow
+        // (project_from_quantized_row).  (b is this layer's weights, cs the stream the layer's work is queued on, T
+        // the tokens of the window: upstream's names in this function.)
+        project_from_quantized_row(from_row, g_xq_, T, cs, [&](const W& projection_weights, float* projection_output) {
+            gproj(projection_weights, hn_, projection_output, T, true, cs);
+        });
         gproj(b.f_b, g_fa_, g_f_, T, false, cs);   // the low-rank gates' second halves (their inputs quantized in turn)
         gproj(b.g_b, g_ga_, g_g2_, T, false, cs);
         // the states after rows 0 .. n_snaps - 1, for spec_step: the convolutions then go row by row, their history
@@ -539,10 +560,13 @@ void PlainModel::record_dsa(const GBlock& b, int T, strata::gpu::Stream cs) {
     const float eps = (float) s.rms_eps;
         const int64_t d = b.idx;
         // from the block row: q_a, kv_a, the indexer's key and pool gate (its q8_1), its head weights (F32)
-        gproj(b.q_a, hn_, g_qa_, T, true, cs);
-        gproj(b.kv_a, hn_, g_absT_, T, true, cs);   // the raw latent, normed into g_kv_ below
-        gproj(b.idx_k, hn_, g_ik_, T, true, cs);
-        gproj(b.idx_gate, hn_, g_ig_, T, true, cs);
+        // (the raw latent of kv_a is normed into g_kv_ below.)  XeMaya (b60-decode): as few launches as the 16-lane
+        // kernels allow (project_from_quantized_row); b is this layer's weights, cs its stream, T the window's tokens
+        const std::pair<const W*, float*> from_row[] = {
+            {&b.q_a, g_qa_}, {&b.kv_a, g_absT_}, {&b.idx_k, g_ik_}, {&b.idx_gate, g_ig_}};
+        project_from_quantized_row(from_row, g_xq_, T, cs, [&](const W& projection_weights, float* projection_output) {
+            gproj(projection_weights, hn_, projection_output, T, true, cs);
+        });
         k::f32_gemv_fp32_mmvf_multi(hn_, N, b.idx_proj, g_iw_, IH, N, IH, T, cs);
         k::scale_inplace(g_iw_, (int64_t) T * IH, 1.0f / std::sqrt((float) (ID * IH)), cs);
         k::native_qsa_rms_norm_weighted(g_absT_, b.kv_a_norm, g_kv_, (int) KVR, T, eps, cs);
