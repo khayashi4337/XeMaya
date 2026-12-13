@@ -332,15 +332,17 @@ template<> struct Split<22> {   // IQ2_S
 
 template<> struct Split<19> {   // IQ1_S (ggml-cuda's vec_dot_iq1_s_q8_1): one 32-value sub-block, a scale and a delta
     struct W { int g[8]; float d1q, delta; };
-    static W load(const void* vbq, int kbx, int iqs) {
+    static W load(const void* vbq, int kbx, int iqs) { return load(vbq, kbx, iqs, iq1s_grid_gpu); }
+    // XeMaya (b60-expert-stage): `grid` the codebook to decode with (iq1s_grid_gpu, or its copy in local memory)
+    static W load(const void* vbq, int kbx, int iqs, const uint32_t* grid) {
         const block_iq1_s* bq1 = (const block_iq1_s*) vbq + kbx;
         const uint32_t qs = (uint32_t) get_int_b2(bq1->qs, iqs);
         const int qh = bq1->qh[iqs];
         W r{};
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const int grid = (int) iq1s_grid_gpu[byte_of(qs, l0 / 2) | (((qh >> 3 * (l0 / 2)) & 0x07) << 8)];
-            r.g[l0] = (grid >> 0) & 0x0F0F0F0F;
-            r.g[l0 + 1] = (grid >> 4) & 0x0F0F0F0F;
+            const int word = (int) grid[byte_of(qs, l0 / 2) | (((qh >> 3 * (l0 / 2)) & 0x07) << 8)];
+            r.g[l0] = (word >> 0) & 0x0F0F0F0F;
+            r.g[l0 + 1] = (word >> 4) & 0x0F0F0F0F;
         }
         r.d1q = (float) bq1->d * (float) (((qh >> 11) & 0x0E) + 1);
         r.delta = -1.0f + IQ1S_DELTA - (float) (qh & 0x8000) * (2.0f * IQ1S_DELTA / 0x8000);
@@ -935,6 +937,8 @@ template<> struct GridOf<16> { using T = uint64_t; static constexpr int N = 256;
 template<> struct GridOf<18> { using T = uint32_t; static constexpr int N = 256; static const T* src() { return iq3xxs_grid; } };
 template<> struct GridOf<21> { using T = uint32_t; static constexpr int N = 512; static const T* src() { return iq3s_grid; } };
 template<> struct GridOf<22> { using T = uint64_t; static constexpr int N = 1024; static const T* src() { return iq2s_grid; } };
+// XeMaya (b60-expert-stage): IQ1_S's 2048 words (8 KiB) for the Volta gate/up kernel
+template<> struct GridOf<19> { using T = uint32_t; static constexpr int N = 2048; static const T* src() { return iq1s_grid_gpu; } };
 
 // CUDA's __shfl_xor butterfly, in the same order, so a row's sum does not depend on the backend's reduction tree.
 inline float warp_sum(const sycl::sub_group& sg, float v) {
@@ -1203,6 +1207,20 @@ sycl::event launch_native_down(sycl::queue& q, size_t cap_groups, const unsigned
             }
         }
     });
+}
+
+/// XeMaya (b60-expert-stage): whether IQ1_S gate/up rows take the Volta kernel (its codebook and the entries'
+/// activations in local memory, SwiGLU and q8_1 in the same kernel): GLM-5.3-Flash Maya-XS's gate/up, 8 experts a call
+/// 310 -> 293 us on the B60 (native_expert_parity's grouped bench, 2026-12-14).  STRATA_EXPERT_IQ1S_FUSED=0 turns it
+/// off.  The staged rows (16-byte copies of the weight rows into local memory before the dots) were slower there,
+/// 310 -> 492 us, and were taken out (experiments/decode-rest/NOTES.md).
+/// Returns true unless turned off.
+inline bool expert_iq1s_fused_on() {
+    static const bool on = [] {
+        const char* text = std::getenv("STRATA_EXPERT_IQ1S_FUSED");
+        return text == nullptr || text[0] != '0';
+    }();
+    return on;
 }
 
 // ---------------------------------------------------------------- the Volta experts (upstream f6330507)
@@ -2412,14 +2430,22 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const bool had = L.had_block > 0;
     const bool m8 = !(grid_groups > 0 && grid_groups < cap_groups) && !had && exp_mode8(q);
     const size_t xbytes = (size_t) kEntriesPass * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
-    const size_t grid_bytes = L.gu_type == 22 ? sizeof(iq2s_grid) : L.gu_type == 16 ? sizeof(iq2xxs_grid)
+    const size_t grid_bytes = L.gu_type == 19 ? sizeof(iq1s_grid_gpu) : L.gu_type == 22 ? sizeof(iq2s_grid) : L.gu_type == 16 ? sizeof(iq2xxs_grid)
                               : L.gu_type == 18 ? sizeof(iq3xxs_grid) : L.gu_type == 21 ? sizeof(iq3s_grid) : 0;
     const bool fused_gu = m8 && (L.up_type < 0 || L.up_type == L.gu_type) && (L.gu_type == 16 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 ||
-                                 L.gu_type == 23) &&
+                                 L.gu_type == 23 || (L.gu_type == 19 && expert_iq1s_fused_on())) &&
                           grid_bytes + xbytes + (size_t) kEntriesPass * kM8Rows * sizeof(float) <= local_mem_bytes(q);
     const size_t hbytes = (size_t) kEntriesPass * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
-    const bool lds_down = m8 && (L.d_type == 20 || L.d_type == 42) && hbytes <= local_mem_bytes(q);
-    const bool ws_down = lds_down && down_ws_on(q) && hbytes + (size_t) kM8Rows * L.d_row + 32 <= local_mem_bytes(q);
+    // XeMaya (b60-expert-stage): IQ2_XXS down rows too, the entries' h in local memory (GLM-5.3-Flash Maya-XS's down
+    // rows; with the IQ1_S gate/up above, 8 experts a call 310 -> 275 us on the B60, native_expert_parity's grouped
+    // bench, 2026-12-14).  STRATA_EXPERT_IQ2XXS_LDS=0 turns it off.
+    static const bool iq2xxs_lds = [] {
+        const char* text = std::getenv("STRATA_EXPERT_IQ2XXS_LDS");
+        return text == nullptr || text[0] != '0';
+    }();
+    const bool lds_down = m8 && (L.d_type == 20 || L.d_type == 42 || (L.d_type == 16 && iq2xxs_lds)) &&
+                          hbytes <= local_mem_bytes(q);
+    const bool ws_down = lds_down && L.d_type != 16 && down_ws_on(q) && hbytes + (size_t) kM8Rows * L.d_row + 32 <= local_mem_bytes(q);
     if (fused_gu) {
         const size_t cgs = (size_t) cap_groups;
         switch (L.gu_type) {
@@ -2427,6 +2453,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 18: launch_native_gu_fused<18, GU_LPR>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 21: launch_native_gu_fused<21, GU_LPR>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 22: launch_native_gu_fused<22, GU_LPR>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 19: launch_native_gu_fused<19, GU_LPR>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             default: launch_native_gu_fused<23, GU_LPR>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
         }
     } else {
@@ -2507,7 +2534,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         if (ws_down) {
             if (L.d_type == 20) e = launch_native_down_lds<20, down_lpr<20>(), true>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             else e = launch_native_down_lds<42, down_lpr<42>(), true>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-        } else if (L.d_type == 20) e = launch_native_down_lds<20, down_lpr<20>()>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        } else if (L.d_type == 16) e = launch_native_down_lds<16, down_lpr<16>()>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else if (L.d_type == 20) e = launch_native_down_lds<20, down_lpr<20>()>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else e = launch_native_down_lds<42, down_lpr<42>()>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     } else
     switch (L.d_type) {
