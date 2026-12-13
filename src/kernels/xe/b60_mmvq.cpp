@@ -78,7 +78,8 @@ struct ActivationFactors {
 };
 static_assert(sizeof(ActivationFactors) == sizeof(Vector16Bytes), "the factors are staged as one 16-byte vector");
 
-// one byte of a little-endian word array (the packed scales)
+// Purpose: one byte of a little-endian word array (the packed scales).
+// words: the array; byte_index: the byte's index from the array's start.  Returns the byte, 0..255.
 inline int byte_of(const uint32_t* words, int byte_index) {
     return (int) ((words[byte_index / BYTES_PER_WORD] >> (BITS_PER_BYTE * (byte_index % BYTES_PER_WORD))) & BYTE_MASK);
 }
@@ -102,11 +103,16 @@ struct Q4KFormat {
     // ggml's get_scale_min_k4: the low 6 bits of a byte, or 4 low bits from one byte and 2 high bits from another
     static constexpr int SIX_BIT_MASK = 0x3F, FOUR_BIT_MASK = 0xF, HIGH_TWO_BITS_SHIFT = 6;
 
-    // The rows start where whole 16-byte vectors do when the matrix does (a row is a whole number of blocks).
+    // Purpose: whether this format's blocks can be read as whole 16-byte vectors.
+    // weights: the matrix; blocks_per_row: n_in / 256.  Returns true where they can: the rows start where whole
+    // vectors do when the matrix does (a row is a whole number of 144-byte blocks).
     static bool fits(const void* weights, int /*blocks_per_row*/) {
         return reinterpret_cast<uintptr_t>(weights) % sizeof(Vector16Bytes) == 0;
     }
 
+    // Purpose: read one block into a lane's registers.
+    // weights: the matrix; row, block_in_row: which block; blocks_per_row: n_in / 256;
+    // words: WORDS_IN_REGISTERS words that receive the block as it is in memory.
     static void load_block(const uint8_t* weights, int row, int block_in_row, int blocks_per_row, uint32_t* words) {
         const auto* vectors = reinterpret_cast<const Vector16Bytes*>(
             weights + ((std::size_t) row * blocks_per_row + block_in_row) * sizeof(Block));
@@ -119,7 +125,8 @@ struct Q4KFormat {
         }
     }
 
-    // ggml's get_scale_min_k4: sub-block `sub_block`'s 6-bit scale and min, from the 12 packed bytes
+    // Purpose: ggml's get_scale_min_k4.  words: a block as load_block left it; sub_block: 0..7.
+    // scale, min (out): the sub-block's 6-bit scale and min, from the 12 packed bytes.
     static void unpack_scale_and_min(const uint32_t* words, int sub_block, int& scale, int& min) {
         const uint32_t* packed = words + FIRST_SCALE_WORD;
         constexpr int HALF = SUB_BLOCKS_PER_BLOCK / 2;
@@ -134,7 +141,9 @@ struct Q4KFormat {
         }
     }
 
-    // Adds one sub-block's products with each column's activations to `sums`.
+    // Purpose: add one sub-block's products with each column's activations to `sums`.
+    // words: the block as load_block left it; sub_block: 0..7; codes, factors: that sub-block's staged
+    // activations for each column; sums (in, out): the row's running sum for each column.
     // A Q4_K value is d * scale * code - dmin * min (code 0..15), so with activations d8 * q8 a sub-block gives
     //   d * scale * d8 * sum(code * q8)  -  dmin * min * d8 * sum(q8)
     // where the second sum is the staged d8_times_code_sum.
@@ -190,11 +199,15 @@ struct Q6KRowsFormat {
     // A block's pieces are 16-byte aligned when the row is: a row of B blocks is 210 B bytes, a multiple of 16 when
     // B is a multiple of 8, and each array inside it is a multiple of 16 (B * 128, B * 64, B * 16) from the row.
     static constexpr int BLOCKS_FOR_ALIGNED_ROWS = 8;
+    // Purpose and arguments: Q4KFormat::fits'.  Returns true where the matrix is 16-byte aligned and a row has a
+    // multiple of 8 blocks.
     static bool fits(const void* weights, int blocks_per_row) {
         return reinterpret_cast<uintptr_t>(weights) % sizeof(Vector16Bytes) == 0
                && blocks_per_row % BLOCKS_FOR_ALIGNED_ROWS == 0;
     }
 
+    // Purpose and arguments: Q4KFormat::load_block's; words receive the low bits, the high bits, the scales and d
+    // (FIRST_HIGH_WORD, FIRST_SCALE_WORD and D_WORD say where).
     static void load_block(const uint8_t* weights, int row, int block_in_row, int blocks_per_row, uint32_t* words) {
         const uint8_t* row_start = weights + (std::size_t) row * blocks_per_row * BLOCK_BYTES;
         auto load_vectors = [&](const uint8_t* source, int vectors, uint32_t* destination) {
@@ -220,7 +233,7 @@ struct Q6KRowsFormat {
         words[D_WORD] = d_values[block_in_row];   // the half's bits, in the word's low 16
     }
 
-    // Adds one sub-block's products with each column's activations to `sums`.  The codes are 0..63 (positive as
+    // Purpose and arguments: Q4KFormat::accumulate's.  The codes are 0..63 (positive as
     // signed bytes), so dp4a takes them as they are and the offset of 32 comes off as 32 * sum(q8) of each
     // 16-value half (the staged half sums); the integers are those of ggml's vec_dot_q6_K_q8_1.
     template<int COLUMNS>
@@ -304,7 +317,8 @@ struct MatVecKernel {
         return ((std::size_t) column * SUB_BLOCKS_PER_BLOCK + sub_block) * blocks_per_row + block_in_row;
     }
 
-    // Every lane of the work-group copies some of the activation blocks into local memory, with their factors.
+    // Purpose: every lane of the work-group copies some of the activation blocks into local memory, with their
+    // factors.  item: this lane; blocks_per_row: n_in / 256 (the staged arrays' fastest dimension).
     void stage_activations(const sycl::nd_item<1>& item, int blocks_per_row) const {
         const int q81_blocks_per_column = n_in / VALUES_PER_Q8_1_BLOCK;
         const int lanes_in_work_group = (int) item.get_local_range(0);
@@ -410,6 +424,7 @@ struct DeviceFit {
     bool has_large_register_file;     // the device builds kernels with grf_size<256>
 };
 
+// Purpose: what the kernels need of the queue's device, asked once a device.  Returns it (kept for the process).
 const DeviceFit& device_fit(sycl::queue& queue) {
     static std::mutex mutex;
     static std::unordered_map<std::size_t, DeviceFit> by_device;
@@ -513,23 +528,28 @@ void launch_for_columns(sycl::queue& queue, const DeviceFit& fit, const uint8_t*
     else launch_for_row_width<Format, COLUMNS, 1>(queue, weights, activations, output, n_in, n_out);
 }
 
-// Checks what every format needs, then launches; false (nothing enqueued) where it does not apply.
+// Purpose: the body of b60_q4_k_mmvq and b60_q6_k_rows_mmvq (their arguments, see b60_mmvq.hpp), for one weight
+// format.  Checks what the layout needs of the call and of the device, then picks the kernel's shape (columns,
+// rows a lane, lanes a row) and enqueues it.
+// Returns true when enqueued; false, with nothing enqueued, where the layout does not apply.
 template<typename Format>
-bool try_launch(const void* weights, const void* x_q8_1, float* output, int n_in, int n_out, int ncols, void* stream) {
-    if (!b60_mmvq_enabled() || n_in % VALUES_PER_SUPER_BLOCK != 0 || n_out <= 0 || ncols < 1
-        || ncols > MAX_ACTIVATION_COLUMNS)
+bool try_launch(const void* weights, const void* activations_q8_1, float* output, int n_in, int n_out, int columns,
+                void* stream) {
+    if (!b60_mmvq_enabled() || n_in % VALUES_PER_SUPER_BLOCK != 0 || n_out <= 0 || columns < 1
+        || columns > MAX_ACTIVATION_COLUMNS)
         return false;
     // the weight pieces are read as 16-byte vectors, the activations as 4-byte words
-    if (!Format::fits(weights, n_in / VALUES_PER_SUPER_BLOCK) || reinterpret_cast<uintptr_t>(x_q8_1) % BYTES_PER_WORD != 0)
+    if (!Format::fits(weights, n_in / VALUES_PER_SUPER_BLOCK)
+        || reinterpret_cast<uintptr_t>(activations_q8_1) % BYTES_PER_WORD != 0)
         return false;
     auto& queue = core::Runtime::get().stream(stream);
     const DeviceFit& fit = device_fit(queue);
-    const std::size_t staged_bytes = (std::size_t) ncols * (n_in / VALUES_PER_Q8_1_BLOCK)
+    const std::size_t staged_bytes = (std::size_t) columns * (n_in / VALUES_PER_Q8_1_BLOCK)
                                      * (WORDS_PER_SUB_BLOCK * BYTES_PER_WORD + sizeof(ActivationFactors));
     if (!fit.has_sub_group_size || staged_bytes > fit.local_memory_bytes) return false;
     const auto* weight_bytes = static_cast<const uint8_t*>(weights);
-    const auto* activations = static_cast<const Q81Block*>(x_q8_1);
-    switch (ncols) {
+    const auto* activations = static_cast<const Q81Block*>(activations_q8_1);
+    switch (columns) {
         case 1: launch_for_columns<Format, 1>(queue, fit, weight_bytes, activations, output, n_in, n_out); break;
         case 2: launch_for_columns<Format, 2>(queue, fit, weight_bytes, activations, output, n_in, n_out); break;
         case 3: launch_for_columns<Format, 3>(queue, fit, weight_bytes, activations, output, n_in, n_out); break;
@@ -554,12 +574,13 @@ bool b60_mmvq_enabled() {
 
 void b60_mmvq_set_enabled(bool enabled) { enabled_override.store(enabled ? 1 : 0, std::memory_order_relaxed); }
 
-bool b60_q4_k_mmvq(const void* weights, const void* x_q8_1, float* output, int n_in, int n_out, int ncols, void* stream) {
-    return try_launch<Q4KFormat>(weights, x_q8_1, output, n_in, n_out, ncols, stream);
+bool b60_q4_k_mmvq(const void* weights, const void* activations_q8_1, float* output, int n_in, int n_out, int columns,
+                   void* stream) {
+    return try_launch<Q4KFormat>(weights, activations_q8_1, output, n_in, n_out, columns, stream);
 }
 
-bool b60_q6_k_rows_mmvq(const void* weights, const void* x_q8_1, float* output, int n_in, int n_out, int ncols,
-                        void* stream) {
-    return try_launch<Q6KRowsFormat>(weights, x_q8_1, output, n_in, n_out, ncols, stream);
+bool b60_q6_k_rows_mmvq(const void* weights, const void* activations_q8_1, float* output, int n_in, int n_out,
+                        int columns, void* stream) {
+    return try_launch<Q6KRowsFormat>(weights, activations_q8_1, output, n_in, n_out, columns, stream);
 }
 }  // namespace strata::kernels

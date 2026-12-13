@@ -971,7 +971,9 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     case 20: return mmvq_pair<IQ4NLTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
     case 14: return mmvq_pair<Q6KTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
     case kNativeQ6KRows:
-        // XeMaya (b60-decode): the 16-lane layout as two launches where it applies (it has no pair form yet)
+        // XeMaya (b60-decode): the 16-lane layout as two launches where it applies (it has no pair form yet).
+        // w1, w2: the pair's two weight matrices (for example a dense FFN's gate and up projections), of one shape;
+        // y1, y2: their outputs.  Both are computed from the same activations x_q8_1.
         if (b60_q6_k_rows_mmvq(w1, x_q8_1, y1, n_in, n_out, ncols, stream)) {
             if (!b60_q6_k_rows_mmvq(w2, x_q8_1, y2, n_in, n_out, ncols, stream))   // same shape: cannot differ
                 throw std::logic_error("b60_q6_k_rows_mmvq took the first matrix of a pair but not the second");

@@ -3,16 +3,44 @@
 #pragma once
 // Q4_K and Q6_K x Q8_1 matrix-vector products laid out for GPUs whose native sub-group is 16 lanes (Intel Xe2):
 // a lane a whole weight block read as 16-byte vectors, the activations staged in local memory
-// (src/kernels/xe/b60_mmvq.cpp says why).  The arguments are native_q4_k_mmvq's.
+// (src/kernels/xe/b60_mmvq.cpp says why and how).
+//
+// They take the place of native_q4_k_mmvq and of native_mmvq's kNativeQ6KRows path where they apply, and give
+// the same products up to float rounding (a relative error of about 1e-7: the sums run in another order).
 namespace strata::kernels {
-// true: enqueued.  false, nothing enqueued, where it does not apply: STRATA_B60_MMVQ=0, n_in not a multiple of 256,
-// ncols outside 1..4, weights not 16-byte aligned, a device without 16-lane sub-groups or with too little local
-// memory for the activations.  The caller then takes native_q4_k_mmvq.
-bool b60_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
-// The same for Q6_K in the engine's split row order (kNativeQ6KRows, native_mmvq.hpp); also false where a row's
-// block count is not a multiple of 8 (its pieces would not start on 16-byte boundaries).
-bool b60_q6_k_rows_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
-bool b60_mmvq_enabled();   // STRATA_B60_MMVQ (default on); =0 keeps the native kernels
-// for tests and benchmarks: compare against the native kernels in one process (overrides STRATA_B60_MMVQ)
+
+/// Purpose: output = weights x activations for Q4_K weights (ggml's 144-byte blocks, row after row), the decode's
+/// matrix-vector products, with the layout for 16-lane sub-groups.
+///
+/// weights           n_out rows of n_in / 256 Q4_K blocks, in device memory, 16-byte aligned
+/// activations_q8_1  `columns` columns of n_in values, quantized by native_quantize_q8_1 (n_in / 32 Q8_1 blocks
+///                   a column, one column after another), in device memory
+/// output            `columns` columns of n_out floats (column c at output + c * n_out), in device memory
+/// n_in, n_out       the matrix's columns (a multiple of 256) and rows
+/// columns           the activation vectors multiplied at once (1 to 4: the decode's tokens of a verify window)
+/// stream            the queue to enqueue on (a queue of the Xe runtime, as native_mmvq takes it)
+///
+/// Returns true when the product was enqueued.  Returns false, with nothing enqueued, where this layout does not
+/// apply, and the caller then takes the native kernel: STRATA_B60_MMVQ=0 (or b60_mmvq_set_enabled(false)), n_in
+/// not a multiple of 256, columns outside 1..4, the weights not 16-byte aligned or the activations not 4-byte
+/// aligned, a device without 16-lane sub-groups, or too little local memory for the staged activations.
+bool b60_q4_k_mmvq(const void* weights, const void* activations_q8_1, float* output, int n_in, int n_out, int columns,
+                   void* stream);
+
+/// Purpose: the same for Q6_K weights in the engine's split row order (kNativeQ6KRows, native_mmvq.hpp: a row's
+/// low 4 bits, high 2 bits, scales and d values as four arrays, one after another).
+///
+/// The arguments are b60_q4_k_mmvq's, with weights in that order.  Also returns false where a row's block count
+/// (n_in / 256) is not a multiple of 8: its arrays would then not start on 16-byte boundaries.
+bool b60_q6_k_rows_mmvq(const void* weights, const void* activations_q8_1, float* output, int n_in, int n_out,
+                        int columns, void* stream);
+
+/// Whether the two functions above may run: STRATA_B60_MMVQ (unset or anything but 0: yes; 0: no, the native
+/// kernels always), unless b60_mmvq_set_enabled set it.
+bool b60_mmvq_enabled();
+
+/// For tests and benchmarks: switch the two functions on or off in this process (overrides STRATA_B60_MMVQ),
+/// so the native kernels' results and speed can be compared with these in one run.
 void b60_mmvq_set_enabled(bool enabled);
-}
+
+}  // namespace strata::kernels
