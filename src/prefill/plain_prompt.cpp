@@ -12,6 +12,9 @@
 // The state is left as the windows leave it: the GDN recurrent state and conv history (the same layouts), the K/V
 // cells of the chunk's positions.  The decode then continues at the next position.
 #include "strata/core/plain_model.hpp"
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include "strata/hybrid/segment.hpp"
 #include "strata/core/expert_tier.hpp"
 
@@ -234,6 +237,41 @@ bool PlainModel::prompt_settle(std::string& err) {
     return ok;
 }
 
+// XeMaya experiment (b60-split-rows): the row-aware CPU share's costs (see prompt_routed).
+struct SplitRows {
+    bool on = false;
+    double ac = 1.75, bc = 0.182, ag = 11.68, bg = 0.185, cg = 0.00176;
+};
+static const SplitRows& split_rows() {
+    static const SplitRows r = [] {
+        SplitRows v;
+        const char* e = std::getenv("STRATA_SPLIT_ROWS");   // on by default; STRATA_SPLIT_ROWS=0: the old share
+        if (e != nullptr && (e[0] == '0' || e[0] == 0)) return v;
+        v.on = true;
+        double x[5];
+        if (e != nullptr && std::sscanf(e, "%lf,%lf,%lf,%lf,%lf", &x[0], &x[1], &x[2], &x[3], &x[4]) == 5) {
+            v.ac = x[0]; v.bc = x[1]; v.ag = x[2]; v.bg = x[3]; v.cg = x[4];
+        }
+        std::fprintf(stderr, "strata plain: row-aware CPU share: CPU %.3f + %.4f x rows ms, GPU %.3f + %.4f x missed + %.5f x rows ms\n",
+                     v.ac, v.bc, v.ag, v.bg, v.cg);
+        return v;
+    }();
+    return r;
+}
+
+// XeMaya experiment (b60-split-log): STRATA_SPLIT_LOG=1 writes one line a layer of the prompt path to stderr: the
+// missed experts on the GPU and on the CPU (their count, their rows, a histogram of rows an expert), the CPU's time
+// and the layer's time to a stream sync (the sync is added only with the log on).  For fitting the CPU/GPU split's
+// cost by rows.
+static bool split_log_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SPLIT_LOG");
+        return v != nullptr && v[0] != '0';
+    }();
+    return on;
+}
+static double g_split_cpu_ms = 0.0;
+
 bool PlainModel::prompt_cpu_experts(int64_t ml, const std::vector<int32_t>& experts, const std::vector<int32_t>& count,
                                     const std::vector<int32_t>& start, std::string& err) {
     // On the host while the GPU computes its share: each routed row's token quantized once to the layer's native
@@ -265,9 +303,12 @@ bool PlainModel::prompt_cpu_experts(int64_t ml, const std::vector<int32_t>& expe
         }
         jobs.push_back(j);
     }
+    const auto t_cpu0 = std::chrono::steady_clock::now();
     for (size_t i = 0; i < jobs.size(); i += kc::ExpertPool::kMaxSplitMulti)
         pool_->run_split_multi_native(f, jobs.data() + i,
                                       (int) std::min<size_t>(kc::ExpertPool::kMaxSplitMulti, jobs.size() - i));
+    if (split_log_on())
+        g_split_cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cpu0).count();
     if (!strata::gpu::copy_async(P.cpu, P.h_cpu, (size_t) (q * N) * 4, cs_) ||
         !strata::gpu::copy_async(P.cpu_row, P.h_cpu_row, (size_t) q * 4, cs_)) {
         err = std::string("plain prompt: the CPU's rows: ") + strata::gpu::last_error();
@@ -535,6 +576,28 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, int32_t* r
         const double fixed = strata::prefill::cpu_share_setting();
         int want = fixed > 0.0 ? (int) std::lround(fixed * (double) n_missed)
                                : n_missed - pcie_split_m(split_, true, n_missed, hits);
+        // XeMaya experiment (b60-split-rows), on by default (STRATA_SPLIT_ROWS=0: off; "ac,bc,ag,bg,cg": the costs) picks the CPU's count from
+        // the rows, as Fiddler / HeteroMoE: the CPU takes the k candidates with the fewest rows, costing
+        // ac + bc x their rows (ms); the GPU the rest of the layer, ag + bg x its missed experts + cg x all its rows;
+        // k minimizes the larger.  Defaults fitted on the B60 + Ryzen 7 9700X, GLM-5.3-Flash Maya-XS (2026-12-13,
+        // STRATA_SPLIT_LOG): CPU 1.75 + 0.182 x rows (R2 0.98), GPU 11.68 + 0.185 x missed + 0.00176 x rows (R2 0.99).
+        if (const SplitRows& sr = split_rows(); sr.on && !(fixed > 0.0)) {
+            int64_t all_rows = 0, pre = 0;
+            for (int64_t e = 0; e < E; ++e) all_rows += count[(size_t) e];
+            double best = 1e300;
+            int pick = 0;
+            for (int j = 0; j <= (int) missed.size(); ++j) {
+                if (j > 0) {
+                    const int32_t c = missed[(size_t) j - 1].first;
+                    if (c > k::cpu::MAXT || pre + c > P.cpu_cap) break;
+                    pre += c;
+                }
+                const double tc = j > 0 ? sr.ac + sr.bc * (double) pre : 0.0;
+                const double tg = sr.ag + sr.bg * (double) (n_missed - j) + sr.cg * (double) (all_rows - pre);
+                if (const double t = std::max(tc, tg); t < best) { best = t; pick = j; }
+            }
+            want = pick;
+        }
         int64_t rows = 0;
         for (const auto& [c, e] : missed) {
             if (want <= 0 || c > k::cpu::MAXT || rows + c > P.cpu_cap) break;
@@ -586,6 +649,8 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, int32_t* r
     if (use_mmq && up_xq2) prefill::mmq::quantize(P.hn, P.src, P.xq2, up_type, N, N, T * K, cs);
     else prefill::gather_rows16(P.x16, P.src, P.xs16, T * K, N, cs);
     mark(1);
+    const auto t_split0 = std::chrono::steady_clock::now();
+    g_split_cpu_ms = 0.0;
     // whether a missed expert's blob is assembled into a short-lived buffer, asked of each: with a RAM copy of part
     // of the layer the first expert says nothing of the others (as the read-ahead below)
     bool transient = false;
@@ -854,6 +919,32 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, int32_t* r
                        reinterpret_cast<uint8_t*>(P.parts), cs);
     if (!use_mmq && !cpu_experts.empty() && !prompt_cpu_experts(ml, cpu_experts, count, start, err))
         return false;
+    if (split_log_on()) {
+        const double t_host = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_split0).count();
+        if (!strata::gpu::stream_sync(cs)) {
+            err = std::string("plain prompt: ") + strata::gpu::last_error();
+            return false;
+        }
+        const double t_all = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_split0).count();
+        // rows an expert: 1, 2, 3, 4, 5-8, 9-32, 33+
+        auto bin = [](int32_t c) { return c <= 4 ? c - 1 : c <= 8 ? 4 : c <= 32 ? 5 : 6; };
+        int hc[7] = {0}, hg[7] = {0}, hh[7] = {0};
+        int64_t rc = 0, rg = 0, rh = 0;
+        int nc = 0, ng = 0, nh = 0;
+        for (int64_t e = 0; e < E; ++e) {
+            const int32_t c = count[(size_t) e];
+            if (c <= 0) continue;
+            if (on_cpu[(size_t) e]) { ++hc[bin(c)]; rc += c; ++nc; }
+            else if (res_[(size_t) (ml * E + e)] < 0) { ++hg[bin(c)]; rg += c; ++ng; }
+            else { ++hh[bin(c)]; rh += c; ++nh; }
+        }
+        std::fprintf(stderr,
+                     "split-log layer %lld T %lld hit %d/%lld rows | gpu-miss %d/%lld rows [%d %d %d %d %d %d %d] | "
+                     "cpu %d/%lld rows [%d %d %d %d %d %d %d] %.3f ms | host %.3f ms all %.3f ms\n",
+                     (long long) ml, (long long) T, nh, (long long) rh, ng, (long long) rg, hg[0], hg[1], hg[2], hg[3],
+                     hg[4], hg[5], hg[6], nc, (long long) rc, hc[0], hc[1], hc[2], hc[3], hc[4], hc[5], hc[6],
+                     g_split_cpu_ms, t_host, t_all);
+    }
     return true;
 }
 
