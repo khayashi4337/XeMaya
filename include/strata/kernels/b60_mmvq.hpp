@@ -22,8 +22,8 @@ namespace strata::kernels {
 ///
 /// Returns true when the product was enqueued.  Returns false, with nothing enqueued, where this layout does not
 /// apply, and the caller then takes the native kernel: STRATA_B60_MMVQ=0 (or b60_mmvq_set_enabled(false)), n_in
-/// not a multiple of 256, columns outside 1..4, the weights not 16-byte aligned or the activations not 4-byte
-/// aligned, or a device without 16-lane sub-groups.
+/// not a multiple of 256, columns outside 1..4, the weights or the activations not 16-byte aligned, a device
+/// without 16-lane sub-groups, or one whose register file cannot hold a row's block and the activations.
 bool b60_q4_k_mmvq(const void* weights, const void* activations_q8_1, float* output, int n_in, int n_out, int columns,
                    void* stream);
 

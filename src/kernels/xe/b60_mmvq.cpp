@@ -14,8 +14,8 @@
 //  1. One lane owns whole weight blocks and reads each as 16-byte vectors, so the lanes of a sub-group read
 //     consecutive blocks of a row: contiguous stretches of memory.  A row with fewer blocks than the sub-group has
 //     lanes shares the sub-group with other rows (LANES_PER_ROW).
-//  2. The activations (a few KB to a few tens of KB) are read straight from global memory, where the caches hold
-//     them for all the rows; the factors that depend only on them (d8, d8 * the sum of the codes, the sums of each
+//  2. The activations (a few KB to a few tens of KB) are read straight from global memory, as 16-byte vectors
+//     (load_activations says why), where the caches hold them for all the rows; the factors that depend only on them (d8, d8 * the sum of the codes, the sums of each
 //     half's codes) are computed as they are read, once for all the rows a lane holds.  An earlier version copied
 //     them into local memory first: the copy, the barrier after it and the local memory it took (up to 55 KB a
 //     work-group, which let fewer work-groups run at once) cost more than they saved.  On the B60 a forward pass
@@ -287,7 +287,23 @@ constexpr int MAX_ACTIVATION_COLUMNS = 4;      // the decode's verify window is 
 // sub-block's unpacked codes): with it, Q4_K's 2 rows and 1 column (336 bytes) stay in the default file, and
 // IGC's dump of that kernel shows numGRF=128 and no spills (2026-12-14, IGC 2.28.4); 2 rows and 3 columns do not.
 constexpr int DEFAULT_REGISTER_BYTES_PER_LANE = 512;
+constexpr int LARGE_REGISTER_BYTES_PER_LANE = 1024;   // 256 registers of 64 bytes for 16 lanes
 constexpr int REGISTER_BYTES_LEFT_FOR_THE_REST = 112;
+
+// The activations a lane reads at once: the Q8_1 blocks of one column that a weight block's sub-blocks meet are
+// consecutive in memory (8 blocks of 36 bytes, 288 bytes), and start on a 16-byte boundary when the activations
+// do (a column is n_in / 256 such stretches).  A lane reads ACTIVATION_SUB_BLOCKS_PER_LOAD of them (144 bytes)
+// as 9 16-byte vectors, instead of 9 4-byte words each: with 3 columns the 4-byte reads, not the weights', set
+// the pace (on the B60, q, k and v read at 246 GB/s with 1 row a lane against 389 with the activations' reads
+// left out; mmvq_bench, 2026-12-14).  4 sub-blocks is the fewest whose bytes are whole 16-byte vectors.
+constexpr int ACTIVATION_SUB_BLOCKS_PER_LOAD = 4;
+constexpr int ACTIVATION_LOADS_PER_BLOCK = SUB_BLOCKS_PER_BLOCK / ACTIVATION_SUB_BLOCKS_PER_LOAD;
+constexpr int ACTIVATION_WORDS_PER_LOAD = ACTIVATION_SUB_BLOCKS_PER_LOAD * (int) sizeof(Q81Block) / BYTES_PER_WORD;
+static_assert(ACTIVATION_SUB_BLOCKS_PER_LOAD * sizeof(Q81Block) % sizeof(Vector16Bytes) == 0,
+              "an activation load must be whole 16-byte vectors");
+constexpr int ACTIVATION_VECTORS_PER_LOAD = ACTIVATION_WORDS_PER_LOAD / WORDS_PER_VECTOR;
+constexpr int Q81_WORDS = sizeof(Q81Block) / BYTES_PER_WORD;   // a block in words: d and sum, then 8 of codes
+constexpr int Q81_FIRST_CODE_WORD = offsetof(Q81Block, codes) / BYTES_PER_WORD;
 
 // Matrices of one format and one n_in that multiply the same activations, taken in one launch as if their rows
 // were one matrix's, one after another (the decode's q, k and v projections, for example).  One launch reads
@@ -321,25 +337,44 @@ struct MatVecKernel {
     static constexpr int ROWS_PER_WORK_GROUP = ROWS_SHARING_A_SUB_GROUP * SUB_GROUPS_PER_WORK_GROUP * ROWS_PER_LANE;
     static constexpr int REGISTER_BYTES_IN_FLIGHT =
         ROWS_PER_LANE * Format::WORDS_IN_REGISTERS * BYTES_PER_WORD                                // the blocks
-        + COLUMNS * (WORDS_PER_SUB_BLOCK * BYTES_PER_WORD + (int) sizeof(ActivationFactors));     // a sub-block
+        + COLUMNS * ACTIVATION_WORDS_PER_LOAD * BYTES_PER_WORD;                                     // a load
     static constexpr bool NEEDS_LARGE_REGISTER_FILE =
         REGISTER_BYTES_IN_FLIGHT > DEFAULT_REGISTER_BYTES_PER_LANE - REGISTER_BYTES_LEFT_FOR_THE_REST;
+    // a shape whose blocks and activations would not fit even the large register file is not launched (they would
+    // spill to memory)
+    static constexpr bool FITS_LARGE_REGISTER_FILE =
+        REGISTER_BYTES_IN_FLIGHT <= LARGE_REGISTER_BYTES_PER_LANE - REGISTER_BYTES_LEFT_FOR_THE_REST;
 
-    // Purpose: read one sub-block of one column's activations from global memory and compute its factors.
-    // column, block_in_row, sub_block: which; codes, factors (out): as Format::accumulate takes them.
-    void read_activations(int column, int block_in_row, int sub_block, sycl::int4 (&codes)[ACTIVATION_HALVES],
-                          ActivationFactors& factors) const {
-        const Q81Block& source = activations[(std::size_t) column * (n_in / VALUES_PER_Q8_1_BLOCK)
-                                             + block_in_row * SUB_BLOCKS_PER_BLOCK + sub_block];
-        const auto* code_words = reinterpret_cast<const int*>(source.codes);
+    // Purpose: read ACTIVATION_SUB_BLOCKS_PER_LOAD consecutive sub-blocks of one column's activations from global
+    // memory, as 16-byte vectors.  column, block_in_row: which weight block they meet; first_sub_block: the first
+    // of them (a multiple of ACTIVATION_SUB_BLOCKS_PER_LOAD); words (out): their Q8_1 blocks as they are in memory.
+    void load_activations(int column, int block_in_row, int first_sub_block, uint32_t* words) const {
+        const auto* vectors = reinterpret_cast<const Vector16Bytes*>(
+            activations + (std::size_t) column * (n_in / VALUES_PER_Q8_1_BLOCK) + block_in_row * SUB_BLOCKS_PER_BLOCK
+            + first_sub_block);
+        #pragma unroll
+        for (int vector_index = 0; vector_index < ACTIVATION_VECTORS_PER_LOAD; ++vector_index) {
+            const Vector16Bytes vector = vectors[vector_index];
+            #pragma unroll
+            for (int word_in_vector = 0; word_in_vector < WORDS_PER_VECTOR; ++word_in_vector)
+                words[WORDS_PER_VECTOR * vector_index + word_in_vector] = vector[word_in_vector];
+        }
+    }
+
+    // Purpose: one sub-block's codes and factors, as Format::accumulate takes them, from the words load_activations
+    // read.  words: those words; sub_block_in_load: 0 .. ACTIVATION_SUB_BLOCKS_PER_LOAD - 1; codes, factors (out).
+    static void unpack_activations(const uint32_t* words, int sub_block_in_load, sycl::int4 (&codes)[ACTIVATION_HALVES],
+                                   ActivationFactors& factors) {
+        const uint32_t* block_words = words + Q81_WORDS * sub_block_in_load;
         int half_sums[ACTIVATION_HALVES] = {};
         #pragma unroll
         for (int word = 0; word < WORDS_PER_SUB_BLOCK; ++word) {
             const int half = word / WORDS_PER_ACTIVATION_HALF;
-            codes[half][word % WORDS_PER_ACTIVATION_HALF] = code_words[word];
-            half_sums[half] = dp4a(ONE_IN_EACH_BYTE, code_words[word], half_sums[half]);
+            const int code_word = (int) block_words[Q81_FIRST_CODE_WORD + word];
+            codes[half][word % WORDS_PER_ACTIVATION_HALF] = code_word;
+            half_sums[half] = dp4a(ONE_IN_EACH_BYTE, code_word, half_sums[half]);
         }
-        const float d8 = (float) source.d_and_sum[0];
+        const float d8 = (float) sycl::bit_cast<sycl::half2>(block_words[0])[0];   // d_and_sum is the first word
         factors = ActivationFactors{d8, d8 * (float) (half_sums[0] + half_sums[1]), half_sums[0], half_sums[1]};
     }
 
@@ -366,17 +401,26 @@ struct MatVecKernel {
                                    blocks_per_row, block_words[row_slot]);
             }
             #pragma unroll
-            for (int sub_block = 0; sub_block < SUB_BLOCKS_PER_BLOCK; ++sub_block) {
-                // this sub-block's activations, read once for all the lane's rows
-                sycl::int4 activation_codes[COLUMNS][ACTIVATION_HALVES];
-                ActivationFactors activation_factors[COLUMNS];
+            for (int activation_load = 0; activation_load < ACTIVATION_LOADS_PER_BLOCK; ++activation_load) {
+                // these sub-blocks' activations, read once for all the lane's rows
+                const int first_sub_block = activation_load * ACTIVATION_SUB_BLOCKS_PER_LOAD;
+                uint32_t activation_words[COLUMNS][ACTIVATION_WORDS_PER_LOAD];
                 #pragma unroll
                 for (int column = 0; column < COLUMNS; ++column)
-                    read_activations(column, block_in_row, sub_block, activation_codes[column], activation_factors[column]);
+                    load_activations(column, block_in_row, first_sub_block, activation_words[column]);
                 #pragma unroll
-                for (int row_slot = 0; row_slot < ROWS_PER_LANE; ++row_slot)
-                    Format::template accumulate<COLUMNS>(block_words[row_slot], sub_block, activation_codes,
-                                                         activation_factors, sums[row_slot]);
+                for (int sub_block_in_load = 0; sub_block_in_load < ACTIVATION_SUB_BLOCKS_PER_LOAD; ++sub_block_in_load) {
+                    sycl::int4 activation_codes[COLUMNS][ACTIVATION_HALVES];
+                    ActivationFactors activation_factors[COLUMNS];
+                    #pragma unroll
+                    for (int column = 0; column < COLUMNS; ++column)
+                        unpack_activations(activation_words[column], sub_block_in_load, activation_codes[column],
+                                           activation_factors[column]);
+                    #pragma unroll
+                    for (int row_slot = 0; row_slot < ROWS_PER_LANE; ++row_slot)
+                        Format::template accumulate<COLUMNS>(block_words[row_slot], first_sub_block + sub_block_in_load,
+                                                             activation_codes, activation_factors, sums[row_slot]);
+                }
             }
         }
         // Add up the lanes of each row and write it: the LANES_PER_ROW lanes of a row are neighbours (lane /
@@ -432,8 +476,8 @@ const DeviceFit& device_fit(sycl::queue& queue) {
     // not offer it (as xmx_gemm.cpp's large_grf_ok checks).  The probe is the largest kernel this file launches,
     // so a device that builds it builds every one that needs the large file.
     try {
-        using Probe = MatVecKernel<Q6KRowsFormat, SUB_GROUP_SIZE, MAX_ACTIVATION_COLUMNS, SUB_GROUP_SIZE, 4>;
-        static_assert(Probe::NEEDS_LARGE_REGISTER_FILE);
+        using Probe = MatVecKernel<Q4KFormat, SUB_GROUP_SIZE, 1, SUB_GROUP_SIZE, 4>;
+        static_assert(Probe::NEEDS_LARGE_REGISTER_FILE && Probe::FITS_LARGE_REGISTER_FILE);
         (void) sycl::get_kernel_bundle<sycl::bundle_state::executable>(queue.get_context(), {device},
                                                                          {sycl::get_kernel_id<Probe>()});
         fit.has_large_register_file = true;
@@ -479,36 +523,44 @@ void launch_for_row_width(sycl::queue& queue, const MatrixGroup& matrices, const
     else launch<Format, COLUMNS, SUB_GROUP_SIZE / 8, ROWS_PER_LANE>(queue, matrices, activations, n_in);
 }
 
-// How many rows a lane holds: the most (of 4, 2, 1) whose weight blocks and activations fit the register file the
-// device offers - the large one where it builds kernels with it (DeviceFit), else the default.  More rows read
-// each activation sub-block (and its factors) for more rows: on the B60 a forward pass of the decode's products
-// read at 233 GB/s with 1 row, 306 with 2 and 305 with 4 at 3 columns, 300, 341 and 350 at 1 column
-// (mmvq_bench, 2026-12-14; measured on the B60 only).
-// STRATA_B60_MMVQ_ROWS=1|2|4 caps it (an experiment's setting).
+// How many rows a lane holds: 2 where its weight blocks and activations fit the register file the device offers
+// (the large one where it builds kernels with it, DeviceFit, else the default), else 1.  More rows use each
+// activation read for more rows, fewer give the GPU more sub-groups to run at once.  On the B60, with the
+// activations read as 16-byte vectors, 2 was the best or within the noise of the best for every shape of
+// mmvq_bench at 1 and 3 columns; at 1 column, q, k and v read at 398, 418 and 411 GB/s with 1, 2 and 4 rows, and
+// the KDA output projection (4096 rows) at 346, 381 and 339 (2026-12-14; measured on the B60 only).
+// STRATA_B60_MMVQ_ROWS=1|2|4 asks for another count (an experiment's setting; still only where it fits).
 template<typename Format, int COLUMNS, int ROWS_PER_LANE>
 bool fits_register_file(bool has_large_register_file) {
-    return has_large_register_file
-           || !MatVecKernel<Format, SUB_GROUP_SIZE, COLUMNS, SUB_GROUP_SIZE, ROWS_PER_LANE>::NEEDS_LARGE_REGISTER_FILE;
+    using Kernel = MatVecKernel<Format, SUB_GROUP_SIZE, COLUMNS, SUB_GROUP_SIZE, ROWS_PER_LANE>;
+    return (has_large_register_file && Kernel::FITS_LARGE_REGISTER_FILE) || !Kernel::NEEDS_LARGE_REGISTER_FILE;
 }
 
-int rows_per_lane_cap() {
+int rows_per_lane_setting() {
     static const int cap = [] {
         const char* value = std::getenv("STRATA_B60_MMVQ_ROWS");
-        return value ? std::atoi(value) : 0;   // 0: no cap
+        return value ? std::atoi(value) : 0;   // 0: not set
     }();
     return cap;
 }
 
+constexpr int DEFAULT_ROWS_PER_LANE = 2;
+
+// Purpose: launch with the rows a lane holds chosen as above.  Returns false, launching nothing, where not even
+// one row's block and activations fit the device's register file (they would spill to memory).
 template<typename Format, int COLUMNS>
-void launch_for_columns(sycl::queue& queue, const DeviceFit& fit, const MatrixGroup& matrices,
+bool launch_for_columns(sycl::queue& queue, const DeviceFit& fit, const MatrixGroup& matrices,
                         const Q81Block* activations, int n_in) {
-    const int cap = rows_per_lane_cap();
+    const int asked = rows_per_lane_setting() > 0 ? rows_per_lane_setting() : DEFAULT_ROWS_PER_LANE;
     const bool large = fit.has_large_register_file;
-    if ((cap == 0 || cap >= 4) && fits_register_file<Format, COLUMNS, 4>(large))
+    if (asked >= 4 && fits_register_file<Format, COLUMNS, 4>(large))
         launch_for_row_width<Format, COLUMNS, 4>(queue, matrices, activations, n_in);
-    else if ((cap == 0 || cap >= 2) && fits_register_file<Format, COLUMNS, 2>(large))
+    else if (asked >= 2 && fits_register_file<Format, COLUMNS, 2>(large))
         launch_for_row_width<Format, COLUMNS, 2>(queue, matrices, activations, n_in);
-    else launch_for_row_width<Format, COLUMNS, 1>(queue, matrices, activations, n_in);
+    else if (fits_register_file<Format, COLUMNS, 1>(large))
+        launch_for_row_width<Format, COLUMNS, 1>(queue, matrices, activations, n_in);
+    else return false;
+    return true;
 }
 
 // Purpose: the body of every entry point (their arguments, see b60_mmvq.hpp), for one weight format.  Checks what
@@ -522,8 +574,8 @@ bool try_launch(int count, const void* const* weights, float* const* outputs, co
     if (!b60_mmvq_enabled() || count < 1 || count > MAX_MATRICES_IN_A_GROUP || n_in % VALUES_PER_SUPER_BLOCK != 0
         || columns < 1 || columns > MAX_ACTIVATION_COLUMNS)
         return false;
-    // the activations are read as 4-byte words; each matrix's pieces as 16-byte vectors (Format::fits)
-    if (reinterpret_cast<uintptr_t>(activations_q8_1) % BYTES_PER_WORD != 0) return false;
+    // the activations and each matrix's pieces are read as 16-byte vectors (load_activations, Format::fits)
+    if (reinterpret_cast<uintptr_t>(activations_q8_1) % sizeof(Vector16Bytes) != 0) return false;
     MatrixGroup matrices{};
     matrices.count = count;
     long long total_rows = 0;
@@ -541,12 +593,12 @@ bool try_launch(int count, const void* const* weights, float* const* outputs, co
     if (!fit.has_sub_group_size) return false;
     const auto* activations = static_cast<const Q81Block*>(activations_q8_1);
     switch (columns) {
-        case 1: launch_for_columns<Format, 1>(queue, fit, matrices, activations, n_in); break;
-        case 2: launch_for_columns<Format, 2>(queue, fit, matrices, activations, n_in); break;
-        case 3: launch_for_columns<Format, 3>(queue, fit, matrices, activations, n_in); break;
-        case 4: launch_for_columns<Format, 4>(queue, fit, matrices, activations, n_in); break;
+        case 1: return launch_for_columns<Format, 1>(queue, fit, matrices, activations, n_in);
+        case 2: return launch_for_columns<Format, 2>(queue, fit, matrices, activations, n_in);
+        case 3: return launch_for_columns<Format, 3>(queue, fit, matrices, activations, n_in);
+        case 4: return launch_for_columns<Format, 4>(queue, fit, matrices, activations, n_in);
     }
-    return true;
+    return false;
 }
 
 // The type ids the group entry takes (native_mmvq's: GGML's, and the engine's own row orders)
