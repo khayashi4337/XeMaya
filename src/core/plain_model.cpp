@@ -109,8 +109,9 @@ std::vector<int32_t> PlainModel::pregate_ranked_guesses(int64_t ml, int input, i
                            ((size_t) ml * Stats::kInputs + (size_t) input) * rows_per_layer * Stats::kGuessesPerInput;
     std::vector<int> guess_rank((size_t) E, 0);
     for (int row = 0; row < rows; ++row) {
-        const int32_t* top_8 = lists + (size_t) row * Stats::kGuessSizes[0];
         const int32_t* top_16 = lists + (size_t) Stats::kGuessSizes[0] * rows + (size_t) row * Stats::kGuessSizes[1];
+        // the top 8: their own list when counting, else the top 16's first 8 (the selection writes best first)
+        const int32_t* top_8 = pregate_.counting ? lists + (size_t) row * Stats::kGuessSizes[0] : top_16;
         // (an id out of range would be a stale or torn read: skipped)
         for (int index = 0; index < Stats::kGuessSizes[0]; ++index)
             if (top_8[index] >= 0 && top_8[index] < E) guess_rank[(size_t) top_8[index]] += 2;

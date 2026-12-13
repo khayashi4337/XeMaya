@@ -680,8 +680,12 @@ bool PlainModel::record_moe(const GBlock& b, int64_t ml, int T, uint32_t& ring, 
                                      Stats::kGuessesPerInput;
                 int list_offset = 0;
                 for (int guess_size : Stats::kGuessSizes) {
-                    // without the counting only the lists the guess slots rank by (the top 8 and 16)
-                    if (!pregate_.counting && guess_size > Stats::kGuessSizes[1]) break;
+                    // without the counting only the top 16, which the guess slots rank by: the selection writes its
+                    // picks best first (glm5_router_sigmoid), so its first 8 are the top 8 (pregate_ranked_guesses)
+                    if (!pregate_.counting && guess_size != Stats::kGuessSizes[1]) {
+                        list_offset += guess_size;
+                        continue;
+                    }
                     k::glm5_router_sigmoid(pregate_.scratch_logits, next_block.router_b, T, (int) E, guess_size, false,
                                            1.0f, lists + (size_t) list_offset * T, pregate_.scratch_weights, cs);
                     list_offset += guess_size;
