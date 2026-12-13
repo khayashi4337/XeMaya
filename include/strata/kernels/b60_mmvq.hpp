@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 // Q4_K and Q6_K x Q8_1 matrix-vector products laid out for GPUs whose native sub-group is 16 lanes (Intel Xe2):
-// a lane a whole weight block read as 16-byte vectors, the activations staged in local memory
+// a lane a whole weight block read as 16-byte vectors, the activations read from the caches beside it
 // (src/kernels/xe/b60_mmvq.cpp says why and how).
 //
 // They take the place of native_q4_k_mmvq and of native_mmvq's kNativeQ6KRows path where they apply, and give
@@ -23,7 +23,7 @@ namespace strata::kernels {
 /// Returns true when the product was enqueued.  Returns false, with nothing enqueued, where this layout does not
 /// apply, and the caller then takes the native kernel: STRATA_B60_MMVQ=0 (or b60_mmvq_set_enabled(false)), n_in
 /// not a multiple of 256, columns outside 1..4, the weights not 16-byte aligned or the activations not 4-byte
-/// aligned, a device without 16-lane sub-groups, or too little local memory for the staged activations.
+/// aligned, or a device without 16-lane sub-groups.
 bool b60_q4_k_mmvq(const void* weights, const void* activations_q8_1, float* output, int n_in, int n_out, int columns,
                    void* stream);
 

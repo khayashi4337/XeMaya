@@ -14,10 +14,13 @@
 //  1. One lane owns whole weight blocks and reads each as 16-byte vectors, so the lanes of a sub-group read
 //     consecutive blocks of a row: contiguous stretches of memory.  A row with fewer blocks than the sub-group has
 //     lanes shares the sub-group with other rows (LANES_PER_ROW).
-//  2. The activations are copied once a work-group into local memory, in an order where the lanes (which hold
-//     consecutive blocks) read consecutive 16-byte vectors, so no two lanes wait on the same local-memory bank.
-//     Beside the codes go the factors that depend only on the activations (d8, d8 * sum of the codes, the sums of
-//     each half's codes), computed once here instead of once a weight row.
+//  2. The activations (a few KB to a few tens of KB) are read straight from global memory, where the caches hold
+//     them for all the rows; the factors that depend only on them (d8, d8 * the sum of the codes, the sums of each
+//     half's codes) are computed as they are read, once for all the rows a lane holds.  An earlier version copied
+//     them into local memory first: the copy, the barrier after it and the local memory it took (up to 55 KB a
+//     work-group, which let fewer work-groups run at once) cost more than they saved.  On the B60 a forward pass
+//     of the decode's products went from 257 to 307 GB/s (3 columns) and 319 to 357 (1 column) without it
+//     (mmvq_bench, 2026-12-14).
 //  3. A lane may hold several rows' blocks in registers (ROWS_PER_LANE) and apply each activation vector it reads
 //     to all of them.
 // A format (Q4KFormat, Q6KRowsFormat below) says how a lane loads its block into registers and how one 32-value
@@ -69,14 +72,13 @@ constexpr int ONE_IN_EACH_BYTE = 0x01010101;   // dp4a with it: the sum of the o
 constexpr int BITS_PER_BYTE = 8;
 constexpr uint32_t BYTE_MASK = 0xFF;
 
-// One staged sub-block of activations: its codes (two 16-byte halves) and its factors.
+// One sub-block of activations as a lane uses it: its codes (two 16-byte halves, beside) and its factors.
 struct ActivationFactors {
     float d8;                    // the codes' scale
     float d8_times_code_sum;     // d8 * sum of the 32 codes (Q4_K's min term)
     int first_half_code_sum;     // sum of codes 0..15 and of 16..31 (Q6_K's offset of 32, a scale every 16)
     int second_half_code_sum;
 };
-static_assert(sizeof(ActivationFactors) == sizeof(Vector16Bytes), "the factors are staged as one 16-byte vector");
 
 // Purpose: one byte of a little-endian word array (the packed scales).
 // words: the array; byte_index: the byte's index from the array's start.  Returns the byte, 0..255.
@@ -142,11 +144,11 @@ struct Q4KFormat {
     }
 
     // Purpose: add one sub-block's products with each column's activations to `sums`.
-    // words: the block as load_block left it; sub_block: 0..7; codes, factors: that sub-block's staged
+    // words: the block as load_block left it; sub_block: 0..7; codes, factors: that sub-block's
     // activations for each column; sums (in, out): the row's running sum for each column.
     // A Q4_K value is d * scale * code - dmin * min (code 0..15), so with activations d8 * q8 a sub-block gives
     //   d * scale * d8 * sum(code * q8)  -  dmin * min * d8 * sum(q8)
-    // where the second sum is the staged d8_times_code_sum.
+    // where the second sum is the factors' d8_times_code_sum.
     template<int COLUMNS>
     static void accumulate(const uint32_t* words, int sub_block, const sycl::int4 (&codes)[COLUMNS][ACTIVATION_HALVES],
                            const ActivationFactors (&factors)[COLUMNS], float (&sums)[COLUMNS]) {
@@ -235,7 +237,7 @@ struct Q6KRowsFormat {
 
     // Purpose and arguments: Q4KFormat::accumulate's.  The codes are 0..63 (positive as
     // signed bytes), so dp4a takes them as they are and the offset of 32 comes off as 32 * sum(q8) of each
-    // 16-value half (the staged half sums); the integers are those of ggml's vec_dot_q6_K_q8_1.
+    // 16-value half (the factors' half sums); the integers are those of ggml's vec_dot_q6_K_q8_1.
     template<int COLUMNS>
     static void accumulate(const uint32_t* words, int sub_block, const sycl::int4 (&codes)[COLUMNS][ACTIVATION_HALVES],
                            const ActivationFactors (&factors)[COLUMNS], float (&sums)[COLUMNS]) {
@@ -270,10 +272,10 @@ struct Q6KRowsFormat {
 };
 
 // ---- the launch shape ----
-// Sub-groups of a work-group: they share one copy of the activations in local memory, so more of them copy it
-// less often, but a larger work-group with its local memory leaves fewer work-groups running at once.  8 (a
-// 128-lane work-group) is the size the read-only probes (experiments/mmvq-own/pattern*.cpp) reached 443-450 GB/s
-// with on the B60; other sizes were not measured for these kernels.
+// Sub-groups of a work-group.  The sub-groups share nothing (no local memory, no barrier), so this only sets how
+// the rows are handed out.  8 (a 128-lane work-group) is the size the read-only probes
+// (experiments/mmvq-own/pattern*.cpp) reached 443-450 GB/s with on the B60; 2, 4 and 16 gave the same or less
+// for these kernels, within mmvq_bench's run-to-run noise of about 10% (2026-12-14).
 constexpr int SUB_GROUPS_PER_WORK_GROUP = 8;
 constexpr int MAX_ACTIVATION_COLUMNS = 4;      // the decode's verify window is at most 3 tokens
 // The default register file is 128 registers of 64 bytes for 16 lanes: 512 bytes a lane.  A kernel whose
@@ -291,16 +293,6 @@ struct MatVecKernel {
     const Q81Block* activations;     // COLUMNS columns of n_in / 32 Q81Blocks
     float* output;                   // COLUMNS columns of n_out floats
     int n_in, n_out;
-    // The staged activations: their codes as [column][half][sub_block][block_in_row] 16-byte vectors, and their
-    // factors as [column][sub_block][block_in_row].
-    // Why block_in_row is the fastest index: at one step the 16 lanes of a sub-group hold 16 consecutive blocks
-    // and all read the same sub_block, so with this order they read 16 consecutive vectors.  In the natural order
-    // ([block][sub_block], as in global memory) they would be 8 sub-blocks x 32 bytes = 256 bytes apart, all on
-    // the same local-memory bank, and would be served one after another (this cost 30% on the B60: 3 columns of
-    // attn_q took 121 us before the reorder, 92 after).
-    sycl::local_accessor<sycl::int4, 1> staged_codes;
-    sycl::local_accessor<ActivationFactors, 1> staged_factors;
-
     static constexpr int ROWS_SHARING_A_SUB_GROUP = SUB_GROUP_SIZE / LANES_PER_ROW;
     static constexpr int ROWS_PER_WORK_GROUP = ROWS_SHARING_A_SUB_GROUP * SUB_GROUPS_PER_WORK_GROUP * ROWS_PER_LANE;
     static constexpr int REGISTER_BYTES_IN_FLIGHT =
@@ -309,37 +301,22 @@ struct MatVecKernel {
     static constexpr bool NEEDS_LARGE_REGISTER_FILE =
         REGISTER_BYTES_IN_FLIGHT > DEFAULT_REGISTER_BYTES_PER_LANE - REGISTER_BYTES_LEFT_FOR_THE_REST;
 
-    static std::size_t staged_codes_index(int column, int half, int sub_block, int block_in_row, int blocks_per_row) {
-        return ((std::size_t) (column * ACTIVATION_HALVES + half) * SUB_BLOCKS_PER_BLOCK + sub_block) * blocks_per_row
-               + block_in_row;
-    }
-    static std::size_t staged_factors_index(int column, int sub_block, int block_in_row, int blocks_per_row) {
-        return ((std::size_t) column * SUB_BLOCKS_PER_BLOCK + sub_block) * blocks_per_row + block_in_row;
-    }
-
-    // Purpose: every lane of the work-group copies some of the activation blocks into local memory, with their
-    // factors.  item: this lane; blocks_per_row: n_in / 256 (the staged arrays' fastest dimension).
-    void stage_activations(const sycl::nd_item<1>& item, int blocks_per_row) const {
-        const int q81_blocks_per_column = n_in / VALUES_PER_Q8_1_BLOCK;
-        const int lanes_in_work_group = (int) item.get_local_range(0);
-        for (int index = (int) item.get_local_id(0); index < COLUMNS * q81_blocks_per_column; index += lanes_in_work_group) {
-            const int column = index / q81_blocks_per_column, q81_block = index % q81_blocks_per_column;
-            const int block_in_row = q81_block / SUB_BLOCKS_PER_BLOCK, sub_block = q81_block % SUB_BLOCKS_PER_BLOCK;
-            const Q81Block& source = activations[index];
-            const auto* code_words = reinterpret_cast<const uint32_t*>(source.codes);
-            int half_sums[ACTIVATION_HALVES] = {};
-            sycl::int4 halves[ACTIVATION_HALVES];
-            for (int word = 0; word < WORDS_PER_SUB_BLOCK; ++word) {
-                const int half = word / WORDS_PER_ACTIVATION_HALF;
-                halves[half][word % WORDS_PER_ACTIVATION_HALF] = (int) code_words[word];
-                half_sums[half] = dp4a(ONE_IN_EACH_BYTE, (int) code_words[word], half_sums[half]);
-            }
-            for (int half = 0; half < ACTIVATION_HALVES; ++half)
-                staged_codes[staged_codes_index(column, half, sub_block, block_in_row, blocks_per_row)] = halves[half];
-            const float d8 = (float) source.d_and_sum[0];
-            staged_factors[staged_factors_index(column, sub_block, block_in_row, blocks_per_row)] =
-                ActivationFactors{d8, d8 * (float) (half_sums[0] + half_sums[1]), half_sums[0], half_sums[1]};
+    // Purpose: read one sub-block of one column's activations from global memory and compute its factors.
+    // column, block_in_row, sub_block: which; codes, factors (out): as Format::accumulate takes them.
+    void read_activations(int column, int block_in_row, int sub_block, sycl::int4 (&codes)[ACTIVATION_HALVES],
+                          ActivationFactors& factors) const {
+        const Q81Block& source = activations[(std::size_t) column * (n_in / VALUES_PER_Q8_1_BLOCK)
+                                             + block_in_row * SUB_BLOCKS_PER_BLOCK + sub_block];
+        const auto* code_words = reinterpret_cast<const int*>(source.codes);
+        int half_sums[ACTIVATION_HALVES] = {};
+        #pragma unroll
+        for (int word = 0; word < WORDS_PER_SUB_BLOCK; ++word) {
+            const int half = word / WORDS_PER_ACTIVATION_HALF;
+            codes[half][word % WORDS_PER_ACTIVATION_HALF] = code_words[word];
+            half_sums[half] = dp4a(ONE_IN_EACH_BYTE, code_words[word], half_sums[half]);
         }
+        const float d8 = (float) source.d_and_sum[0];
+        factors = ActivationFactors{d8, d8 * (float) (half_sums[0] + half_sums[1]), half_sums[0], half_sums[1]};
     }
 
     void operator()(sycl::nd_item<1> item) const {
@@ -352,38 +329,22 @@ struct MatVecKernel {
         const int first_row = sub_group_index * ROWS_SHARING_A_SUB_GROUP * ROWS_PER_LANE + lane / LANES_PER_ROW;
 
         uint32_t block_words[ROWS_PER_LANE][Format::WORDS_IN_REGISTERS];
-        auto load_weight_blocks = [&](int block_in_row) {
+        float sums[ROWS_PER_LANE][COLUMNS] = {};
+        for (int block_in_row = lane_in_row; block_in_row < blocks_per_row; block_in_row += LANES_PER_ROW) {
             #pragma unroll
             for (int row_slot = 0; row_slot < ROWS_PER_LANE; ++row_slot) {
                 // a row past the end reads the last row (a valid address) and its sums are not written
                 const int row = sycl::min(first_row + row_slot * ROWS_SHARING_A_SUB_GROUP, n_out - 1);
                 Format::load_block(weights, row, block_in_row, blocks_per_row, block_words[row_slot]);
             }
-        };
-        // The first blocks' loads go out before the activations are staged, so the memory works on them while the
-        // work-group copies and waits at the barrier.  (On the B60 the gain was within the run-to-run noise of
-        // mmvq_bench, about 5%; it is kept because it cannot be slower.)
-        if (lane_in_row < blocks_per_row) load_weight_blocks(lane_in_row);
-        stage_activations(item, blocks_per_row);
-        sycl::group_barrier(item.get_group());
-
-        float sums[ROWS_PER_LANE][COLUMNS] = {};
-        for (int block_in_row = lane_in_row; block_in_row < blocks_per_row; block_in_row += LANES_PER_ROW) {
-            if (block_in_row != lane_in_row) load_weight_blocks(block_in_row);   // the first was loaded above
             #pragma unroll
             for (int sub_block = 0; sub_block < SUB_BLOCKS_PER_BLOCK; ++sub_block) {
                 // this sub-block's activations, read once for all the lane's rows
                 sycl::int4 activation_codes[COLUMNS][ACTIVATION_HALVES];
                 ActivationFactors activation_factors[COLUMNS];
                 #pragma unroll
-                for (int column = 0; column < COLUMNS; ++column) {
-                    #pragma unroll
-                    for (int half = 0; half < ACTIVATION_HALVES; ++half)
-                        activation_codes[column][half] =
-                            staged_codes[staged_codes_index(column, half, sub_block, block_in_row, blocks_per_row)];
-                    activation_factors[column] =
-                        staged_factors[staged_factors_index(column, sub_block, block_in_row, blocks_per_row)];
-                }
+                for (int column = 0; column < COLUMNS; ++column)
+                    read_activations(column, block_in_row, sub_block, activation_codes[column], activation_factors[column]);
                 #pragma unroll
                 for (int row_slot = 0; row_slot < ROWS_PER_LANE; ++row_slot)
                     Format::template accumulate<COLUMNS>(block_words[row_slot], sub_block, activation_codes,
@@ -420,7 +381,6 @@ struct MatVecKernel {
 constexpr int SUB_GROUP_SIZE = 16;
 struct DeviceFit {
     bool has_sub_group_size;          // the device runs SUB_GROUP_SIZE-lane sub-groups
-    std::size_t local_memory_bytes;   // for the staged activations
     bool has_large_register_file;     // the device builds kernels with grf_size<256>
 };
 
@@ -436,7 +396,6 @@ const DeviceFit& device_fit(sycl::queue& queue) {
     DeviceFit fit{};
     const auto sizes = device.get_info<sycl::info::device::sub_group_sizes>();
     fit.has_sub_group_size = std::find(sizes.begin(), sizes.end(), (std::size_t) SUB_GROUP_SIZE) != sizes.end();
-    fit.local_memory_bytes = device.get_info<sycl::info::device::local_mem_size>();
     // The large register file: building a kernel that asks for it throws where the device or its compiler does
     // not offer it (as xmx_gemm.cpp's large_grf_ok checks).  The probe is the largest kernel this file launches,
     // so a device that builds it builds every one that needs the large file.
@@ -456,24 +415,16 @@ template<typename Format, int COLUMNS, int LANES_PER_ROW, int ROWS_PER_LANE>
 void launch(sycl::queue& queue, const uint8_t* weights, const Q81Block* activations, float* output, int n_in,
             int n_out) {
     using Kernel = MatVecKernel<Format, SUB_GROUP_SIZE, COLUMNS, LANES_PER_ROW, ROWS_PER_LANE>;
-    const std::size_t q81_blocks_per_column = (std::size_t) n_in / VALUES_PER_Q8_1_BLOCK;
     const std::size_t work_groups = ((std::size_t) n_out + Kernel::ROWS_PER_WORK_GROUP - 1) / Kernel::ROWS_PER_WORK_GROUP;
     const std::size_t lanes_per_work_group = (std::size_t) SUB_GROUPS_PER_WORK_GROUP * SUB_GROUP_SIZE;
-    queue.submit([&](sycl::handler& handler) {
-        sycl::local_accessor<sycl::int4, 1> staged_codes(
-            sycl::range<1>(COLUMNS * q81_blocks_per_column * ACTIVATION_HALVES), handler);
-        sycl::local_accessor<ActivationFactors, 1> staged_factors(sycl::range<1>(COLUMNS * q81_blocks_per_column), handler);
-        handler.parallel_for(sycl::nd_range<1>(work_groups * lanes_per_work_group, lanes_per_work_group),
-                             Kernel{weights, activations, output, n_in, n_out, staged_codes, staged_factors});
-    });
+    queue.parallel_for(sycl::nd_range<1>(work_groups * lanes_per_work_group, lanes_per_work_group),
+                       Kernel{weights, activations, output, n_in, n_out});
 }
 
 // How many lanes share a row: the sub-group's lanes split a row's blocks, and a row with fewer blocks than that
-// shares the sub-group with other rows (a power-of-two share each).  A lane that reads only one block then adds up
-// and writes, before the memory has delivered much: attn_q (4096 x 8192, 16 blocks a row) read at 318 GB/s with
-// 16 lanes a row against attn_output's 412 (8192 x 4096, 2 blocks a lane) with the arithmetic left out
-// (mmvq_bench, 2026-12-14, the B60).  STRATA_B60_MMVQ_MIN_BLOCKS (an experiment's setting, default 1): the
-// fewest blocks a lane should read, by giving a row fewer lanes.
+// shares the sub-group with other rows (a power-of-two share each).  STRATA_B60_MMVQ_MIN_BLOCKS (an experiment's
+// setting, default 1): the fewest blocks a lane should read, by giving a row fewer lanes.  On the B60 2 instead
+// of 1 changed a forward pass of the decode's products by less than mmvq_bench's noise (2026-12-14).
 int min_blocks_per_lane_setting() {
     static const int blocks = [] {
         const char* value = std::getenv("STRATA_B60_MMVQ_MIN_BLOCKS");
@@ -499,8 +450,9 @@ void launch_for_row_width(sycl::queue& queue, const uint8_t* weights, const Q81B
 
 // How many rows a lane holds: the most (of 4, 2, 1) whose weight blocks and activations fit the register file the
 // device offers - the large one where it builds kernels with it (DeviceFit), else the default.  More rows read
-// each staged activation vector for more rows: on the B60, 3 columns of Q4_K attn_q (4096 x 8192) took 87 us
-// with 1 row, 47 with 2 and 45 with 4 (mmvq_bench, 2026-12-14; measured on the B60 only).
+// each activation sub-block (and its factors) for more rows: on the B60 a forward pass of the decode's products
+// read at 233 GB/s with 1 row, 306 with 2 and 305 with 4 at 3 columns, 300, 341 and 350 at 1 column
+// (mmvq_bench, 2026-12-14; measured on the B60 only).
 // STRATA_B60_MMVQ_ROWS=1|2|4 caps it (an experiment's setting).
 template<typename Format, int COLUMNS, int ROWS_PER_LANE>
 bool fits_register_file(bool has_large_register_file) {
@@ -544,9 +496,7 @@ bool try_launch(const void* weights, const void* activations_q8_1, float* output
         return false;
     auto& queue = core::Runtime::get().stream(stream);
     const DeviceFit& fit = device_fit(queue);
-    const std::size_t staged_bytes = (std::size_t) columns * (n_in / VALUES_PER_Q8_1_BLOCK)
-                                     * (WORDS_PER_SUB_BLOCK * BYTES_PER_WORD + sizeof(ActivationFactors));
-    if (!fit.has_sub_group_size || staged_bytes > fit.local_memory_bytes) return false;
+    if (!fit.has_sub_group_size) return false;
     const auto* weight_bytes = static_cast<const uint8_t*>(weights);
     const auto* activations = static_cast<const Q81Block*>(activations_q8_1);
     switch (columns) {
