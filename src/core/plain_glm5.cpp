@@ -33,6 +33,7 @@
 #include "strata/kernels/glm5.hpp"
 #include "strata/kernels/native_gdn_preprocess.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/b60_mmvq.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -450,7 +451,29 @@ bool PlainModel::record_gblock(const GBlock& b, int64_t l, int T, uint32_t& ring
         const int64_t hist = C * (s.ssm_d_conv - 1);
         const std::pair<const W*, float*> from_row[] = {{&b.q, g_q_},   {&b.k, g_k_},   {&b.v, g_v_},
                                                         {&b.f_a, g_fa_}, {&b.g_a, g_ga_}, {&b.beta, g_beta_}};
-        for (const auto& [w, y] : from_row) gproj(*w, hn_, y, T, true, cs);
+        // XeMaya (b60-decode): q, k and v (the first three of from_row) in one launch where the 16-lane kernels take
+        // them (one type and width; b60_mmvq.hpp), which reads them faster than one launch each; the results are
+        // the same bit for bit.  (b is this layer's weights, cs the stream the layer's work is queued on, T the
+        // tokens of the window: upstream's names in this function.)
+        const W& query_weights = b.q;
+        const W& key_weights = b.k;
+        const W& value_weights = b.v;
+        std::size_t first_projection_left = 0;   // the projections from_row still has to run, one launch each
+        if (query_weights.type == key_weights.type && query_weights.type == value_weights.type
+            && query_weights.n_in == key_weights.n_in && query_weights.n_in == value_weights.n_in) {
+            const void* qkv_weights[] = {query_weights.data, key_weights.data, value_weights.data};
+            float* qkv_outputs[] = {g_q_, g_k_, g_v_};
+            const int qkv_rows[] = {query_weights.n_out, key_weights.n_out, value_weights.n_out};
+            constexpr int QKV_MATRICES = 3;
+            const strata::gpu::Stream layer_stream = cs;
+            if (k::b60_mmvq_group(query_weights.type, QKV_MATRICES, qkv_weights, qkv_outputs, qkv_rows, g_xq_,
+                                  query_weights.n_in, T, layer_stream))
+                first_projection_left = QKV_MATRICES;
+        }
+        for (std::size_t projection = first_projection_left; projection < std::size(from_row); ++projection) {
+            const auto& [projection_weights, projection_output] = from_row[projection];
+            gproj(*projection_weights, hn_, projection_output, T, true, cs);
+        }
         gproj(b.f_b, g_fa_, g_f_, T, false, cs);   // the low-rank gates' second halves (their inputs quantized in turn)
         gproj(b.g_b, g_ga_, g_g2_, T, false, cs);
         // the states after rows 0 .. n_snaps - 1, for spec_step: the convolutions then go row by row, their history

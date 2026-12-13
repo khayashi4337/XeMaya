@@ -35,7 +35,23 @@ bool b60_q4_k_mmvq(const void* weights, const void* activations_q8_1, float* out
 bool b60_q6_k_rows_mmvq(const void* weights, const void* activations_q8_1, float* output, int n_in, int n_out,
                         int columns, void* stream);
 
-/// Whether the two functions above may run: STRATA_B60_MMVQ (unset or anything but 0: yes; 0: no, the native
+/// Purpose: several matrices that multiply the same activations, in one launch (the decode's q, k and v
+/// projections, for example): one launch reads them faster than one each (src/kernels/xe/b60_mmvq.cpp says how
+/// much).  The results are those of one call each, bit for bit.
+///
+/// weight_type   native_mmvq's type id: 12 (GGML's Q4_K) or kNativeQ6KRows (native_mmvq.hpp); the same for all
+/// count         how many matrices: 1 to 4
+/// weights       count pointers, each as b60_q4_k_mmvq's (or b60_q6_k_rows_mmvq's) weights, all n_in wide
+/// outputs       count pointers, each `columns` columns of that matrix's n_out floats
+/// n_outs        count row counts
+/// The other arguments are b60_q4_k_mmvq's.
+///
+/// Returns true when all of them were enqueued; false, with nothing enqueued, where any of them could not be (as
+/// for the functions above, and for another type or count), and the caller then calls native_mmvq for each.
+bool b60_mmvq_group(int weight_type, int count, const void* const* weights, float* const* outputs, const int* n_outs,
+                    const void* activations_q8_1, int n_in, int columns, void* stream);
+
+/// Whether the functions above may run: STRATA_B60_MMVQ (unset or anything but 0: yes; 0: no, the native
 /// kernels always), unless b60_mmvq_set_enabled set it.
 bool b60_mmvq_enabled();
 

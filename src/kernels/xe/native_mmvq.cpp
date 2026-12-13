@@ -964,6 +964,16 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
 
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream) {
+    // XeMaya (b60-decode): the 16-lane layout takes the pair in one launch where it applies (Q4_K, Q6_K in the
+    // engine's row order).  w1, w2: the pair's two weight matrices (a dense FFN's gate and up projections, for
+    // example), of one shape; y1, y2: their outputs.  Both are computed from the same activations x_q8_1.
+    {
+        const void* pair_weights[] = {w1, w2};
+        float* pair_outputs[] = {y1, y2};
+        const int pair_n_outs[] = {n_out, n_out};
+        if (b60_mmvq_group(ggml_type, 2, pair_weights, pair_outputs, pair_n_outs, x_q8_1, n_in, ncols, stream))
+            return true;
+    }
     switch (ggml_type) {
     case 2: return mmvq_pair<Q40Traits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
     case 6: return mmvq_pair<Q50Traits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
@@ -971,14 +981,6 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     case 20: return mmvq_pair<IQ4NLTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
     case 14: return mmvq_pair<Q6KTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
     case kNativeQ6KRows:
-        // XeMaya (b60-decode): the 16-lane layout as two launches where it applies (it has no pair form yet).
-        // w1, w2: the pair's two weight matrices (for example a dense FFN's gate and up projections), of one shape;
-        // y1, y2: their outputs.  Both are computed from the same activations x_q8_1.
-        if (b60_q6_k_rows_mmvq(w1, x_q8_1, y1, n_in, n_out, ncols, stream)) {
-            if (!b60_q6_k_rows_mmvq(w2, x_q8_1, y2, n_in, n_out, ncols, stream))   // same shape: cannot differ
-                throw std::logic_error("b60_q6_k_rows_mmvq took the first matrix of a pair but not the second");
-            return true;
-        }
         return native_q6_k_rows_ok(n_in) && mmvq_pair<Q6KRowTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
     case kNativeQ8Rows:
         return native_q8_0_rows_ok(n_in) && mmvq_pair<Q80RowTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
