@@ -1055,6 +1055,9 @@ if(STRATA_ENABLE_XE)
     target_link_libraries(iq_parity PRIVATE strata_kernels)
     # the prompt's int8 expert products, in the form the GPU takes (Intel's XMX, NVIDIA's and AMD's matrix engines,
     # dp4a), against ggml's dequantizers on synthetic weights
+    # XeMaya experiment (b60-decode): the decode's Q4_K / Q6_K matrix-vector products alone, at GLM-5.3-Flash's shapes
+    add_executable(mmvq_bench src/kernels/mmvq_bench.cpp)
+    target_link_libraries(mmvq_bench PRIVATE strata_kernels strata_kernels_cpu)
     add_executable(iq_mmq_parity src/kernels/iq_mmq_parity.cpp)
     target_include_directories(iq_mmq_parity PRIVATE third_party/main/ggml)
     target_link_libraries(iq_mmq_parity PRIVATE strata_kernels strata_kernels_cpu)
