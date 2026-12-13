@@ -749,6 +749,17 @@ private:
         float* scratch_weights = nullptr;        ///< device [max_t][32]: the guesses' weights (not used)
         int64_t found[kInputs][3] = {};          ///< actual experts that were among the guesses, per input and size
         int64_t actual_count = 0;                ///< actual experts compared
+        /// The guess slots: per MoE layer and window, the experts not in VRAM that the window used (what the CPU
+        /// computes), and how many of them two sets of slots would have held: `two_ahead` slots filled from input 1
+        /// (the guesses made two layers early) and `one_ahead` slots from input 0 (one layer early), each with the
+        /// best guesses not in VRAM and not already sent.  A guess's rank in an input: 2 for each row whose top 8
+        /// held it, 1 for each row whose top 16 did (ties: the lower number).
+        struct SlotPlan { int two_ahead, one_ahead; };
+        static constexpr SlotPlan kSlotPlans[6] = {{0, 4}, {0, 8}, {4, 4}, {8, 4}, {8, 8}, {12, 8}};
+        int64_t cpu_experts = 0;                 ///< (layer, window) pairs' experts not in VRAM, summed
+        int64_t slot_found[6] = {};              ///< of those, held by the slots, per plan
+        int64_t slot_sent[6] = {};               ///< experts the plan sent (at most its slots)
+        int64_t layer_windows = 0;               ///< (layer, window) pairs counted
     } pregate_;
     /// Count, after a window of `rows` rows has finished, the actual experts the guesses held (pregate_).
     void pregate_count(int rows);

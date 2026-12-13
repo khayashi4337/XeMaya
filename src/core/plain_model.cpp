@@ -125,6 +125,51 @@ void PlainModel::pregate_count(int rows) {
             }
             pregate_.actual_count += K;
         }
+        // the guess slots
+        const int64_t E = spec_.n_expert;
+        auto in_vram = [&](int32_t expert) { return res_[(size_t) (ml * E + expert)] >= 0; };
+        std::vector<char> used_on_cpu((size_t) E, 0);
+        for (int row = 0; row < rows; ++row)
+            for (int64_t chosen = 0; chosen < K; ++chosen) {
+                const int32_t expert = layer_actual[(size_t) row * (size_t) K + (size_t) chosen];
+                if (!in_vram(expert)) used_on_cpu[(size_t) expert] = 1;
+            }
+        // an input's guesses not in VRAM, best first
+        auto ranked_guesses = [&](int input) {
+            const int32_t* lists = pregate_.guesses_host +
+                                   ((size_t) ml * Stats::kInputs + (size_t) input) * rows_per_layer * Stats::kGuessesPerInput;
+            std::vector<int> guess_rank((size_t) E, 0);
+            for (int row = 0; row < rows; ++row) {
+                const int32_t* top_8 = lists + (size_t) row * Stats::kGuessSizes[0];
+                const int32_t* top_16 = lists + (size_t) Stats::kGuessSizes[0] * rows + (size_t) row * Stats::kGuessSizes[1];
+                for (int index = 0; index < Stats::kGuessSizes[0]; ++index) guess_rank[(size_t) top_8[index]] += 2;
+                for (int index = 0; index < Stats::kGuessSizes[1]; ++index) guess_rank[(size_t) top_16[index]] += 1;
+            }
+            std::vector<int32_t> candidates;
+            for (int32_t expert = 0; expert < (int32_t) E; ++expert)
+                if (guess_rank[(size_t) expert] > 0 && !in_vram(expert)) candidates.push_back(expert);
+            std::stable_sort(candidates.begin(), candidates.end(), [&](int32_t left, int32_t right) {
+                return guess_rank[(size_t) left] > guess_rank[(size_t) right];
+            });
+            return candidates;
+        };
+        const std::vector<int32_t> one_ahead_guesses = ranked_guesses(0), two_ahead_guesses = ranked_guesses(1);
+        for (int32_t expert = 0; expert < (int32_t) E; ++expert) pregate_.cpu_experts += used_on_cpu[(size_t) expert];
+        for (int plan = 0; plan < 6; ++plan) {
+            std::vector<char> sent((size_t) E, 0);
+            auto send_best = [&](const std::vector<int32_t>& guesses, int slots) {
+                for (size_t index = 0; index < guesses.size() && slots > 0; ++index)
+                    if (!sent[(size_t) guesses[index]]) {
+                        sent[(size_t) guesses[index]] = 1;
+                        --slots;
+                        ++pregate_.slot_sent[plan];
+                        pregate_.slot_found[plan] += used_on_cpu[(size_t) guesses[index]];
+                    }
+            };
+            send_best(two_ahead_guesses, Stats::kSlotPlans[plan].two_ahead);
+            send_best(one_ahead_guesses, Stats::kSlotPlans[plan].one_ahead);
+        }
+        ++pregate_.layer_windows;
     }
 }
 
@@ -140,6 +185,16 @@ void PlainModel::pregate_report() const {
                      100.0 * pregate_.found[input][0] / pregate_.actual_count,
                      100.0 * pregate_.found[input][1] / pregate_.actual_count,
                      100.0 * pregate_.found[input][2] / pregate_.actual_count);
+    if (pregate_.layer_windows == 0 || pregate_.cpu_experts == 0) return;
+    const double windows = (double) pregate_.layer_windows;
+    std::fprintf(stderr, "strata plain:   guess slots: %.2f experts not in VRAM a layer and window (the CPU's)\n",
+                 pregate_.cpu_experts / windows);
+    for (int plan = 0; plan < 6; ++plan)
+        std::fprintf(stderr, "strata plain:     %2d two ahead + %2d one ahead: sent %.2f a layer and window, held %.1f%% of "
+                             "the CPU's, %.1f%% of those sent were used\n",
+                     PregateStats::kSlotPlans[plan].two_ahead, PregateStats::kSlotPlans[plan].one_ahead,
+                     pregate_.slot_sent[plan] / windows, 100.0 * pregate_.slot_found[plan] / pregate_.cpu_experts,
+                     pregate_.slot_sent[plan] ? 100.0 * pregate_.slot_found[plan] / pregate_.slot_sent[plan] : 0.0);
 }
 
 PlainModel::~PlainModel() {
