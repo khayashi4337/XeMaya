@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <functional>
@@ -173,9 +174,12 @@ int bench() {
     const Combo combos[] = {{"ornith-q4_k_m", GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 2048, 512},
                             {"ornith-3bit", GGML_TYPE_Q3_K, GGML_TYPE_Q2_K, GGML_TYPE_Q2_K, 2048, 512},
                             {"llmjp-q4_k_m", GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_0, 2560, 960},
-                            {"qwen-iq2_xs", GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XS, 2560, 640}};
+                            {"qwen-iq2_xs", GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XS, 2560, 640},
+                            {"glm-maya-xs", GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, 4096, 2048}};
     constexpr int G = 16;
+    const char* only = std::getenv("STRATA_MMQ_BENCH_ONLY");   // B60 experiment: one combination by name
     for (const Combo& c : combos) {
+        if (only != nullptr && std::string(only) != c.name) continue;
         const int64_t N = c.N, FF = c.FF;
         const bool one = c.gate == c.up;   // gate and up as one matrix of 2 FF rows (one product)
         const size_t gb = ggml_row_size(c.gate, N) * (size_t) FF, ub = ggml_row_size(c.up, N) * (size_t) FF;
@@ -222,7 +226,8 @@ int bench() {
                 }
                 k::iq_mmq_grouped(q, (int) c.down, wd, db, N, cols(c.down, FF), G, xh, R, db_, r, di, dn, N);
             });
-            const double us16 = time_us(q, [&] {
+            static const bool int8_only = std::getenv("STRATA_MMQ_BENCH_INT8") != nullptr;   // B60 experiment: no FP16 form (IQ1_S has no dequant_f16)
+            const double us16 = int8_only ? 1e30 : time_us(q, [&] {
                 for (int e = 0; e < G; ++e) {
                     const uint8_t* b = wg + (size_t) e * (gb + ub);
                     uint16_t* o = dq_gu + (size_t) e * (size_t) (2 * FF * N);
@@ -233,8 +238,11 @@ int bench() {
                 k::xmx_gemm_grouped(x16, dq_gu, 2 * FF * N, gu, db_, G, r, 2 * FF, N, s);
                 k::xmx_gemm_grouped(h16, dq_d, N * FF, dn, db_, G, r, N, FF, s);
             });
-            std::printf("  %-14s %3lld rows an expert: int8 %8.1f us  FP16 %8.1f us  %s\n", c.name, (long long) r, us8,
-                        us16, us8 < us16 ? "int8" : "FP16");
+            if (int8_only)
+                std::printf("  %-14s %3lld rows an expert: int8 %8.1f us\n", c.name, (long long) r, us8);
+            else
+                std::printf("  %-14s %3lld rows an expert: int8 %8.1f us  FP16 %8.1f us  %s\n", c.name, (long long) r, us8,
+                            us16, us8 < us16 ? "int8" : "FP16");
         }
     }
     return 0;
@@ -249,9 +257,15 @@ int main(int argc, char** argv) try {
     std::printf("iq_mmq_parity: the int8 expert products %s\n",
                 matrix ? "on the matrix engines" : dp4a ? "by dp4a" : "(neither form runs here: skipped)");
     if (!matrix && !dp4a) return 77;
-    const std::vector<int32_t> three = {5, 40, 17}, one = {70};
+    const std::vector<int32_t> three = {5, 40, 17}, one = {70}, big = {150, 130};   // big: the 128-row tile (B60 experiment)
     int bad = 0;
-    for (const auto& c : {three, one}) {
+    for (const auto& c : {three, one, big}) {
+        bad += check(GGML_TYPE_IQ1_S, 128, 512, c);     // B60 experiment: Maya-XS's gate and up
+        bad += check(GGML_TYPE_IQ2_XXS, 128, 512, c);   // and its down
+        bad += check(GGML_TYPE_IQ1_S, 128, 768, c);     // rows not on 4-byte boundaries: the decode's byte loads
+        bad += check(GGML_TYPE_IQ2_XXS, 128, 768, c);
+        bad += check(GGML_TYPE_IQ1_S, 384, 512, c);     // three column tiles: the words fetched ahead (not in the last)
+        bad += check(GGML_TYPE_IQ2_XXS, 384, 512, c);
         bad += check(GGML_TYPE_Q8_0, 128, 160, c);
         bad += check(GGML_TYPE_IQ3_XXS, 128, 512, c);
         bad += check(GGML_TYPE_IQ2_XS, 128, 512, c);

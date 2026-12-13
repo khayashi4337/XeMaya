@@ -527,6 +527,10 @@ struct Kernel {
     static constexpr int WM = NSGM * SGM * TM, WN = NSGN * SGN * TN;
     static constexpr bool HALF = half_scales<TY>();
     static constexpr bool MIN = has_min<TY>();
+    // B60: the activations' tile in the products' order, 8 rows' 32-byte blocks 256 bytes in a row (one load of the
+    // A matrix, not 8 loads of a row and 8 moves to pack them): from 32 rows an expert 18-26% faster; the 16-row
+    // tile 4-7% slower (its stores?), so not there
+    static constexpr bool APK = IS == 1 && !HALF && WM > 16;
     static constexpr int ISG = IS == 1 ? 16 : IS == 2 ? 8 : SG;   // the sub-group size, and Intel's tile width
     static constexpr int A_N = IS != 0 && HALF ? 2 : 1;           // copies of the activations' tile
     // MIN: the activations' block sums as [block][row] and the weights' min terms as [block][output] after the rest
@@ -653,11 +657,63 @@ struct Kernel {
         mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, IM, IN> ci;
 
         const int64_t kb = K / 32;   // activation scales a row
+        // B60: IQ1_S's weight bytes a work-item decodes in a step, fetched a step ahead (the decode waited on them)
+        constexpr bool BYB = IS == 1 && WN * NB >= 4 * lanes;   // as the decode loop's by_block
+        constexpr int PRE = (WN * NB + lanes - 1) / lanes;
+        // whole aligned words, used as they arrive: a 16-bit or byte load needs a repacking move the compiler puts right
+        // after the load, which waits for it there (unitrace stall sampling, 2026-12-13). Blocks are 50 bytes, so even:
+        // a field's word is at its address rounded down to 4, and the field is that word's low or high half.
+        // IQ2_XXS (66-byte blocks) alike: its sub-block's 8 bytes from 3 words. A word can end 2 bytes past its block
+        // (the last sub-block's, on one of the two boundaries): the next row's. The work-group of the matrix's last rows,
+        // where nothing may follow, decodes from bytes as before (a per-lane choice of a 16-bit load made every lane
+        // wait on it: 8 rows an expert 1119 -> 1237 us; as a branch, 1467).
+        // Only where every row starts on a 4-byte boundary (K a multiple of 512), else the loads as before.
+        struct R19 { uint32_t q0, q1, h, d; uint8_t sq, sh, sd; };
+        constexpr bool PF = (TY == 19 || TY == 16) && !TAIL;
+        const bool words = PF && row_bytes % 4 == 0 && reinterpret_cast<uintptr_t>(wx) % 4 == 0 && n0 + WN < tiles_n * WN;
+        [[maybe_unused]] R19 pre[PRE];
+        [[maybe_unused]] auto fetch19 = [&](int64_t k0n) {
+            if constexpr (TY == 16) {
+                for (int p = 0; p < PRE; ++p) {
+                    const int v = lid + p * lanes;
+                    if (v >= WN * NB) break;
+                    const int nn = BYB ? v / NB : v % WN, b = BYB ? v % NB : v / WN;
+                    const int sb = (int) (k0n / 32) + b;
+                    const uintptr_t bp = reinterpret_cast<uintptr_t>(wx + (size_t) (n0 + nn) * row_bytes) + (size_t) (sb / 8) * sizeof(block_iq2_xxs);
+                    const uintptr_t aq = bp + 2 + 8 * (sb % 8), a0 = aq & ~uintptr_t(3);
+                    pre[p].q0 = *reinterpret_cast<const uint32_t*>(a0);
+                    pre[p].q1 = *reinterpret_cast<const uint32_t*>(a0 + 4);
+                    // the third word, where it would end past the block (the last sub-block, a0 two below aq): its
+                    // first two bytes alone, so that the last block of a buffer reads nothing past it
+                    pre[p].h = *reinterpret_cast<const uint32_t*>(a0 + 8);
+                    pre[p].d = *reinterpret_cast<const uint32_t*>(bp & ~uintptr_t(3));
+                    pre[p].sq = (uint8_t) ((aq & 3) * 8); pre[p].sd = (uint8_t) ((bp & 3) * 8);
+                }
+            }
+            if constexpr (TY == 19) {
+                for (int p = 0; p < PRE; ++p) {
+                    const int v = lid + p * lanes;
+                    if (v >= WN * NB) break;
+                    const int nn = BYB ? v / NB : v % WN, b = BYB ? v % NB : v / WN;
+                    const int sb = (int) (k0n / 32) + b;
+                    const uintptr_t bp = reinterpret_cast<uintptr_t>(wx + (size_t) (n0 + nn) * row_bytes) + (size_t) (sb / 8) * sizeof(block_iq1_s);
+                    const uintptr_t aq = bp + 2 + 4 * (sb % 8), ah = bp + 34 + 2 * (sb % 8);
+                    pre[p].q0 = *reinterpret_cast<const uint32_t*>(aq & ~uintptr_t(3));
+                    pre[p].q1 = *reinterpret_cast<const uint32_t*>((aq & ~uintptr_t(3)) + 4);
+                    pre[p].h = *reinterpret_cast<const uint32_t*>(ah & ~uintptr_t(3));
+                    pre[p].d = *reinterpret_cast<const uint32_t*>(bp & ~uintptr_t(3));
+                    pre[p].sq = (uint8_t) ((aq & 3) * 8); pre[p].sh = (uint8_t) ((ah & 3) * 8); pre[p].sd = (uint8_t) ((bp & 3) * 8);
+                }
+            }
+        };
+        if constexpr (PF) if (words) fetch19(0);
         for (int64_t k0 = 0; k0 < K; k0 += KC) {
             sycl::group_barrier(it.get_group());   // the last step's tiles are read
             const bool last = TAIL && k0 + KC > K;   // TAIL: a last step past K, zeros past it
             for (int v = lid; v < WM * (KC / 16); v += lanes) {
-                const int rr = v / (KC / 16), c = v % (KC / 16) * 16;
+                // APK: v in the order of the local tile (neighbouring work-items' stores side by side)
+                const int rr = !APK ? v / (KC / 16) : v / 16 % (WM / 8) * 8 + v % 16 / 2,
+                          c = !APK ? v % (KC / 16) * 16 : v / 16 / (WM / 8) * 32 + v % 2 * 16;
                 const int64_t row = m0 + rr;
                 u32x4 val = {0u, 0u, 0u, 0u};
                 if (row < rows && (!last || k0 + c < K)) val = *reinterpret_cast<const u32x4*>(xq + (row0 + row) * K + k0 + c);
@@ -666,6 +722,8 @@ struct Kernel {
                     const bool hi = c % 32 >= 16;
                     *reinterpret_cast<u32x4*>(al + static_cast<ptrdiff_t>(rr) * LDA + c) = hi ? z : val;
                     *reinterpret_cast<u32x4*>(al + static_cast<ptrdiff_t>(WM + rr) * LDA + c) = hi ? val : z;
+                } else if constexpr (APK) {
+                    *reinterpret_cast<u32x4*>(al + static_cast<ptrdiff_t>(((c / 32) * (WM / 8) + rr / 8) * 256 + rr % 8 * 32 + c % 32)) = val;
                 } else {
                     *reinterpret_cast<u32x4*>(al + static_cast<ptrdiff_t>(rr) * LDA + c) = val;
                 }
@@ -676,22 +734,68 @@ struct Kernel {
                 xsl[v] = row < rows && (!last || k0 / 32 + b < kb) ? xs[(row0 + row) * kb + k0 / 32 + b] : 0.0f;
                 if constexpr (MIN) xul[v] = row < rows && (!last || k0 / 32 + b < kb) ? xu[(row0 + row) * kb + k0 / 32 + b] : 0.0f;
             }
-            for (int v = lid; v < WN * NB; v += lanes) {
-                // neighbouring work-items: neighbouring outputs of a VNNI row (their stores in local memory side by
-                // side), or, where a work-item decodes four blocks or more a step (the 16-row tile), neighbouring
-                // blocks of one output (their reads of the weights side by side) on Xe2's 16-lane tiles: B70, 16 rows
-                // an expert, Ornith Q4_K_M 228 -> 190 us; the 64-row tile was 3% slower that way, and the A380's
-                // 8-lane 16-row tile 6-23% slower
-                constexpr bool by_block = IS == 1 && WN * NB >= 4 * lanes;
-                const int nn = by_block ? v / NB : v % WN, b = by_block ? v % NB : v / WN;
-                const Sub d = !last || k0 / 32 + b < kb ? Dec<TY>::get(wx + (size_t) (n0 + nn) * row_bytes, (int) (k0 / 32) + b, row_bytes)
-                                                : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K: zeros
-                for (int j = 0; j < 8; ++j) bw[(b * 8 + j) * WN + nn] = d.v[j];
-                wsl[(2 * b) * WN + nn] = d.s0;
-                wsl[(2 * b + 1) * WN + nn] = d.s1;
-                if constexpr (MIN) wml[b * WN + nn] = d.m;
+            if (PF && words) {   // B60: IQ1_S and IQ2_XXS from the words fetched during the last step's products
+              if constexpr (TY == 16) {
+                for (int p = 0; p < PRE; ++p) {
+                    const int v = lid + p * lanes;
+                    if (v >= WN * NB) break;
+                    const int nn = BYB ? v / NB : v % WN, b = BYB ? v % NB : v / WN;
+                    const R19& raw = pre[p];
+                    const uint32_t q2 = (uint32_t) (((uint64_t) raw.q1 << 32 | raw.q0) >> raw.sq);
+                    const uint32_t aux = (uint32_t) (((uint64_t) raw.h << 32 | raw.q1) >> raw.sq);
+                    for (int k = 0; k < 8; k += 2) {
+                        const Int2 gp = grid_pair(iq2xxs_grid, byte_of(q2, k / 2));
+                        const uint32_t s8 = ksigns_byte((uint8_t) (aux >> (7 * k / 2)));
+                        bw[(b * 8 + k) * WN + nn] = signed_bytes((uint32_t) gp.x, sign_mask(s8));
+                        bw[(b * 8 + k + 1) * WN + nn] = signed_bytes((uint32_t) gp.y, sign_mask(s8 >> 4));
+                    }
+                    const float sc = (float) sycl::bit_cast<sycl::half>((uint16_t) (raw.d >> raw.sd)) * (float) (2 * (aux >> 28) + 1) * 0.125f;
+                    wsl[(2 * b) * WN + nn] = sc;
+                    wsl[(2 * b + 1) * WN + nn] = sc;
+                }
+              }
+              if constexpr (TY == 19) {
+                for (int p = 0; p < PRE; ++p) {
+                    const int v = lid + p * lanes;
+                    if (v >= WN * NB) break;
+                    const int nn = BYB ? v / NB : v % WN, b = BYB ? v % NB : v / WN;
+                    const R19& raw = pre[p];
+                    const struct { uint32_t qs, qh; float d; } rw = {
+                        (uint32_t) (((uint64_t) raw.q1 << 32 | raw.q0) >> raw.sq), (raw.h >> raw.sh) & 0xFFFFu,
+                        (float) sycl::bit_cast<sycl::half>((uint16_t) (raw.d >> raw.sd))};
+                    const uint32_t c = rw.qh & 0x8000 ? 0x07070707u : 0x09090909u;
+                    for (int l = 0; l < 4; ++l) {
+                        const uint32_t g = iq1s_grid_gpu[((rw.qs >> (8 * l)) & 0xFFu) | (((rw.qh >> (3 * l)) & 0x07u) << 8)];
+                        bw[(b * 8 + 2 * l) * WN + nn] = (((((g & 0x0F0F0F0Fu) << 3) + c) | 0x80808080u) - 0x10101010u) ^ 0x80808080u;
+                        bw[(b * 8 + 2 * l + 1) * WN + nn] =
+                            ((((((g >> 4) & 0x0F0F0F0Fu) << 3) + c) | 0x80808080u) - 0x10101010u) ^ 0x80808080u;
+                    }
+                    const float sc = rw.d * 0.125f * (float) (2 * ((rw.qh >> 12) & 0x07) + 1);
+                    wsl[(2 * b) * WN + nn] = sc;
+                    wsl[(2 * b + 1) * WN + nn] = sc;
+                }
+              }
+            } else {
+                for (int v = lid; v < WN * NB; v += lanes) {
+                    // neighbouring work-items: neighbouring outputs of a VNNI row (their stores in local memory side by
+                    // side), or, where a work-item decodes four blocks or more a step (the 16-row tile), neighbouring
+                    // blocks of one output (their reads of the weights side by side) on Xe2's 16-lane tiles: B70, 16 rows
+                    // an expert, Ornith Q4_K_M 228 -> 190 us; the 64-row tile was 3% slower that way, and the A380's
+                    // 8-lane 16-row tile 6-23% slower
+                    constexpr bool by_block = IS == 1 && WN * NB >= 4 * lanes;
+                    const int nn = by_block ? v / NB : v % WN, b = by_block ? v % NB : v / WN;
+                    const Sub d = !last || k0 / 32 + b < kb ? Dec<TY>::get(wx + (size_t) (n0 + nn) * row_bytes, (int) (k0 / 32) + b, row_bytes)
+                                                    : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K: zeros
+                    for (int j = 0; j < 8; ++j) bw[(b * 8 + j) * WN + nn] = d.v[j];
+                    wsl[(2 * b) * WN + nn] = d.s0;
+                    wsl[(2 * b + 1) * WN + nn] = d.s1;
+                    if constexpr (MIN) wml[b * WN + nn] = d.m;
+                }
             }
             sycl::group_barrier(it.get_group());
+            if constexpr (PF) {   // the next step's bytes, in flight during this step's products
+                if (words && k0 + KC < K) fetch19(k0 + KC);
+            }
             for (int b = 0; b < NB; ++b) {
                 mx::joint_matrix<sycl::sub_group, int8_t, mx::use::b, IK, IN, mx::layout::ext_intel_packed> bm;
                 mx::joint_matrix_load(sg, bm, bp + static_cast<int>(b * 8 * LDBV + cs * 4), LDBV);
@@ -699,7 +803,10 @@ struct Kernel {
                     const float ws = wsl[(2 * b + h) * WN + cs + lane];   // this lane's column's
                     for (int t = 0; t < TPS; ++t) {
                         mx::joint_matrix<sycl::sub_group, int8_t, mx::use::a, IM, IK, mx::layout::row_major> a;
-                        mx::joint_matrix_load(sg, a, ap + static_cast<int>((h * WM + rs + t * IM) * LDA + b * 32), LDA);
+                        if constexpr (APK)
+                            mx::joint_matrix_load(sg, a, ap + static_cast<int>((b * (WM / 8) + (rs + t * IM) / 8) * 256), 32);
+                        else
+                            mx::joint_matrix_load(sg, a, ap + static_cast<int>((h * WM + rs + t * IM) * LDA + b * 32), LDA);
                         mx::joint_matrix_fill(sg, ci, 0);
                         mx::joint_matrix_mad(sg, ci, a, bm, ci);
                         const float* xr = xsl + static_cast<ptrdiff_t>(b * WM + rs + t * IM);
