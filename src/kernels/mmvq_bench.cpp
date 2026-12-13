@@ -2,12 +2,15 @@
 // shapes and the verify window's 3 columns: time per call and the weight bytes read per second (the B60's
 // GDDR6 is about 456 GB/s).  Random blocks: the time does not depend on the values.
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/b60_mmvq.hpp"
 #include "parity_device.hpp"
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
+#include <cmath>
 #include <random>
 #include <vector>
 
@@ -18,6 +21,7 @@ int main(int argc, char** argv) {
     sycl::queue& q = strata::core::Runtime::get().compute();
     void* s = P::stream();
     const int ncols = argc > 1 ? std::atoi(argv[1]) : 3;
+    const bool own = argc > 2 && argv[2][0] == 'b';   // "b": the B60 kernels where they apply, checked against native
     struct Shape { const char* name; int type; int n_in, n_out, per_token; };   // type 4: Q4_K, 6: Q6_K
     const Shape shapes[] = {
         {"attn_q/k/v (KDA)", 4, 4096, 8192, 72},  {"attn_output (KDA)", 4, 8192, 4096, 24},
@@ -43,8 +47,18 @@ int main(int argc, char** argv) {
             if (sh.type == 4) { std::memcpy(blk, &h, 2); std::memcpy(blk + 2, &h, 2); }
             else std::memcpy(blk + 208, &h, 2);
         }
-        void* w = sycl::malloc_device(wbytes, q);
-        q.memcpy(w, hw.data(), wbytes).wait();
+        // copies of the weights, read in turn, so that together they exceed the GPU's last-level cache a few times
+        // over: one small matrix read again and again would come from the cache, not from memory
+        const std::size_t cache_bytes = q.get_device().get_info<sycl::info::device::global_mem_cache_size>();
+        constexpr std::size_t CACHE_MULTIPLE = 4;
+        const std::size_t weight_copies = std::max<std::size_t>(1, (CACHE_MULTIPLE * cache_bytes + wbytes - 1) / wbytes);
+        std::vector<void*> weight_copy(weight_copies);
+        for (void*& copy : weight_copy) {
+            copy = sycl::malloc_device(wbytes, q);
+            q.memcpy(copy, hw.data(), wbytes).wait();
+        }
+        std::size_t next_copy = 0;
+        void* w = weight_copy[0];
         std::vector<float> hx((size_t) sh.n_in * ncols);
         for (float& v : hx) v = std::uniform_real_distribution<float>(-1, 1)(rng);
         float* x = sycl::malloc_device<float>(hx.size(), q);
@@ -52,25 +66,47 @@ int main(int argc, char** argv) {
         void* xq = sycl::malloc_device(k::native_q8_1_bytes(sh.n_in, ncols), q);
         float* y = sycl::malloc_device<float>((size_t) sh.n_out * ncols, q);
         k::native_quantize_q8_1(x, xq, sh.n_in, ncols, s);
-        auto run = [&] {
+        auto native = [&] {
             if (sh.type == 4) k::native_q4_k_mmvq(w, xq, y, sh.n_in, sh.n_out, ncols, s);
             else k::native_q6_k_mmvq(w, xq, y, sh.n_in, sh.n_out, ncols, s);
         };
+        auto run_on_next_copy = [&] {
+            w = weight_copy[next_copy];
+            next_copy = (next_copy + 1) % weight_copies;
+        };
+        auto run = [&] {
+            if (own && sh.type == 4 && k::b60_q4_k_mmvq(w, xq, y, sh.n_in, sh.n_out, ncols, s)) return;
+            native();
+        };
+        double relerr = 0;
+        if (own) {
+            const size_t ny = (size_t) sh.n_out * ncols;
+            std::vector<float> a(ny), b(ny);
+            native(); q.wait(); q.memcpy(a.data(), y, ny * 4).wait();
+            run(); q.wait(); q.memcpy(b.data(), y, ny * 4).wait();
+            double num = 0, den = 0;
+            for (size_t i = 0; i < ny; ++i) { num += (a[i] - b[i]) * (double) (a[i] - b[i]); den += (double) a[i] * a[i]; }
+            relerr = std::sqrt(num / (den + 1e-30));
+        }
         for (int i = 0; i < 5; ++i) run();
         q.wait();
         double best = 1e30;
         for (int t = 0; t < 5; ++t) {
             const auto t0 = std::chrono::steady_clock::now();
-            for (int i = 0; i < 50; ++i) run();
+            for (int i = 0; i < 50; ++i) {
+                run_on_next_copy();
+                run();
+            }
             q.wait();
             best = std::min(best, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 50);
         }
         const double gbs = (double) wbytes / (best * 1e-6) / 1e9, ms_tok = best * sh.per_token / 1000.0;
         total_ms += ms_tok;
         total_bytes += (double) wbytes * sh.per_token;
-        std::printf("%-22s %6d %6d %9.1f %9.1f %8.1f %7d %9.2f\n", sh.name, sh.n_in, sh.n_out, wbytes / 1e6, best, gbs,
-                    sh.per_token, ms_tok);
-        sycl::free(w, q); sycl::free(x, q); sycl::free(xq, q); sycl::free(y, q);
+        std::printf("%-22s %6d %6d %9.1f %9.1f %8.1f %7d %9.2f  rel %.1e\n", sh.name, sh.n_in, sh.n_out, wbytes / 1e6, best, gbs,
+                    sh.per_token, ms_tok, relerr);
+        for (void* copy : weight_copy) sycl::free(copy, q);
+        sycl::free(x, q); sycl::free(xq, q); sycl::free(y, q);
     }
     std::printf("all: %.2f ms a forward pass (%d columns), %.0f MB read, %.1f GB/s; at 456 GB/s: %.2f ms\n", total_ms,
                 ncols, total_bytes / 1e6, total_bytes / (total_ms * 1e-3) / 1e9, total_bytes / 456e9 * 1e3);
