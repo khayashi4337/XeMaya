@@ -619,6 +619,47 @@ sycl::event launch_row(sycl::queue& q, const void* weights, const void* x_q8_1, 
     });
 }
 
+// XeMaya (b60-heads): launch_row over `heads` matrices at once, the head the second range dimension.  A head's rows run
+// launch_row's code on its own weights, activations and output, so every output is launch_row's bits.
+//   weight_stride, x_stride   bytes between heads' matrices and activations
+//   y_stride                  floats between heads' outputs
+// Returns the kernel's event.
+template<typename F, int NCOLS, int RPG>
+sycl::event launch_row_heads(sycl::queue& q, const void* weights, std::size_t weight_stride, const void* x_q8_1,
+                             std::size_t x_stride, float* y, std::size_t y_stride, int n_in, int n_out, int heads) {
+    static_assert(WARP % F::T == 0, "a block's lanes must divide the sub-group");
+    const std::size_t groups = (std::size_t(n_out) + RPG - 1) / RPG;
+    return q.parallel_for(sycl::nd_range<2>({std::size_t(heads), groups * RPG * WARP}, {1, std::size_t(RPG) * WARP}),
+                          [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = (int) sg.get_local_linear_id();
+        const std::size_t head = it.get_group(0);
+        const int row = (int) it.get_group(1) * RPG + (int) sg.get_group_linear_id();
+        if (row >= n_out) return;                           // whole sub-groups only, and no barrier follows
+        const void* wsrc = static_cast<const uint8_t*>(weights) + head * weight_stride;
+        const auto* x = reinterpret_cast<const Q81Block*>(static_cast<const uint8_t*>(x_q8_1) + head * x_stride);
+        float* ydst = y + head * y_stride;
+        const auto* w = static_cast<const typename F::Block*>(wsrc);
+        const int blocks_per_row = n_in / F::DIV;
+        const int activation_stride = n_in / Q8K;
+        const int kqs = F::kqs(lane);
+        float tmp[NCOLS] = {};
+        for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += WARP / F::T) {
+            typename F::W wv;
+            if constexpr (requires { F::load_row; })
+                wv = F::load_row(static_cast<const uint8_t*>(wsrc), row, kbx, blocks_per_row, kqs);
+            else
+                wv = F::load(w + std::size_t(row) * blocks_per_row + kbx, kqs);
+            for (int j = 0; j < NCOLS; ++j)
+                tmp[j] += F::apply(wv, x + std::size_t(j) * activation_stride + std::size_t(kbx) * F::KBY, kqs);
+        }
+        for (int j = 0; j < NCOLS; ++j) {
+            const float s = warp_sum(sg, tmp[j]);
+            if (lane == 0) ydst[std::size_t(j) * n_out + row] = s;
+        }
+    });
+}
+
 template<typename F, int NCOLS>
 void launch_n(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out) {
     if (NCOLS > 1 && !g_multi_exact) {
@@ -987,6 +1028,61 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     case 23: return mmvq_pair<IQ4XSTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
     default: return false;   // the K-quants' and i-quants' own kernels: two launches
     }
+}
+
+namespace {
+// native_mmvq_heads for one format: the batched launch where launch_n would take launch_row (see launch_n); false,
+// launching nothing, otherwise.  Arguments as native_mmvq_heads'.
+template<typename F>
+bool mmvq_heads(const void* weights, std::size_t weight_stride, const void* x_q8_1, std::size_t x_stride, float* y,
+                std::size_t y_stride, int n_in, int n_out, int ncols, int heads, void* stream) {
+    if (n_in <= 0 || n_in % F::DIV != 0 || n_out <= 0 || ncols < 1 || ncols > MAX_NCOLS || heads < 1) return false;
+    if (ncols > 1 && !g_multi_exact) return false;          // launch_n takes launch_kernel there
+    const int steps = (n_in / F::DIV + WARP / F::T - 1) / (WARP / F::T);
+    if (steps > 10) return false;                           // launch_n takes launch_kernel there
+    validate_pointer(weights);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    auto& q = validate_stream(stream);
+    switch (ncols) {
+        case 1: launch_row_heads<F, 1, 8>(q, weights, weight_stride, x_q8_1, x_stride, y, y_stride, n_in, n_out, heads); break;
+        case 2: launch_row_heads<F, 2, 8>(q, weights, weight_stride, x_q8_1, x_stride, y, y_stride, n_in, n_out, heads); break;
+        case 3: launch_row_heads<F, 3, 8>(q, weights, weight_stride, x_q8_1, x_stride, y, y_stride, n_in, n_out, heads); break;
+        case 4: launch_row_heads<F, 4, 8>(q, weights, weight_stride, x_q8_1, x_stride, y, y_stride, n_in, n_out, heads); break;
+        case 5: launch_row_heads<F, 5, 8>(q, weights, weight_stride, x_q8_1, x_stride, y, y_stride, n_in, n_out, heads); break;
+        case 6: launch_row_heads<F, 6, 8>(q, weights, weight_stride, x_q8_1, x_stride, y, y_stride, n_in, n_out, heads); break;
+        case 7: launch_row_heads<F, 7, 8>(q, weights, weight_stride, x_q8_1, x_stride, y, y_stride, n_in, n_out, heads); break;
+        default: launch_row_heads<F, 8, 8>(q, weights, weight_stride, x_q8_1, x_stride, y, y_stride, n_in, n_out, heads); break;
+    }
+    return true;
+}
+
+/// Whether STRATA_MMVQ_HEADS=0 turns the batched heads off (measuring).  Returns true unless turned off.
+bool mmvq_heads_on() {
+    static const bool on = [] {
+        const char* text = std::getenv("STRATA_MMVQ_HEADS");
+        return text == nullptr || text[0] != '0';
+    }();
+    return on;
+}
+}  // namespace
+
+bool native_mmvq_heads(int ggml_type, const void* weights, std::size_t weight_stride, const void* x_q8_1,
+                       std::size_t x_stride, float* y, std::size_t y_stride, int n_in, int n_out, int ncols, int heads,
+                       void* stream) {
+    if (!mmvq_heads_on()) return false;
+    if (ggml_type == 14) return mmvq_heads<Q6KTraits>(weights, weight_stride, x_q8_1, x_stride, y, y_stride, n_in, n_out, ncols, heads, stream);
+    if (ggml_type == kNativeQ6KRows) {
+        if (!native_q6_k_rows_ok(n_in)) return false;
+        // where b60_q6_k_rows_mmvq would take a head (its checks: 256-value blocks in multiples of 8 a row, 16-byte
+        // aligned weights and activations, at most 4 columns), the per-head calls keep that kernel
+        const bool b60_could = b60_mmvq_enabled() && n_in % 256 == 0 && (n_in / 256) % 8 == 0 && ncols <= 4 &&
+                               reinterpret_cast<uintptr_t>(weights) % 16 == 0 && weight_stride % 16 == 0 &&
+                               reinterpret_cast<uintptr_t>(x_q8_1) % 16 == 0 && x_stride % 16 == 0;
+        if (b60_could) return false;
+        return mmvq_heads<Q6KRowTraits>(weights, weight_stride, x_q8_1, x_stride, y, y_stride, n_in, n_out, ncols, heads, stream);
+    }
+    return false;
 }
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,

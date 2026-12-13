@@ -133,6 +133,16 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
 /// pair), every output the two calls' bits.  Returns false, launching nothing, where that layout does not apply.
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream);
+/// XeMaya (b60-heads): native_mmvq of `heads` matrices of one type and shape, each against its own activations, in
+/// one launch: matrix h at weights + h * weight_stride (bytes), its activations at x_q8_1 + h * x_stride (bytes), its
+/// output at y + h * y_stride (floats).  Every output is the per-head call's bits (the same kernel and arithmetic).
+/// For the per-head loops of GLM-5.3-Flash's DSA attention (attn_k_b, attn_v_b), launched once a head before.
+///   ggml_type      14 (Q6_K) or kNativeQ6KRows; other types return false
+///   ncols          the activation columns a head (1..8)
+/// Returns false, launching nothing, where the per-head calls would take another kernel (the caller then loops).
+bool native_mmvq_heads(int ggml_type, const void* weights, std::size_t weight_stride, const void* x_q8_1,
+                       std::size_t x_stride, float* y, std::size_t y_stride, int n_in, int n_out, int ncols, int heads,
+                       void* stream);
 
 // Q6_K with each row's blocks split into four arrays: the row's ql (128 bytes a block), then its qh (64), its
 // scales (16) and its d (2), each in block order.  A Q6_K block is 210 bytes, so in GGUF order every other block
