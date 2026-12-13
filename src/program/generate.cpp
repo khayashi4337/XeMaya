@@ -104,6 +104,8 @@
 #else
 #include <unistd.h>
 #include <signal.h>
+#include <fcntl.h>
+#include <sys/syscall.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -2268,14 +2270,69 @@ void route_stop_signals() {
     // the process ended read memory the exit had unmapped (an engine memory fault, and a reset).  Of 7 engines ended
     // as everyday use's bench ends them (the server's process group at once) 4 faulted, with STRATA_COPY_ENGINE=0 as
     // well (the runtime's own copies), and none once drained, 2026-10-15.
-    std::thread([set] {
+    // XeMaya (issue #4, b60): the drain alone still faulted on the B60 - 1 of 3 SIGTERMs mid-prompt, 2026-12-13 -
+    // because the engine's other threads went on queueing copies (the prompt's expert uploads) while and after the
+    // queues drained; the exit then tore down the memory those copies read (the experts' RAM, imported for the copy
+    // engine: likely released by the exit before the GPU's file is closed).  So the other threads are parked first, each in a
+    // handler that waits for the exit, and only then the queues drained.  A thread parked holding a lock the drain
+    // needs leaves the drain to the 5 s timer, as before.
+    struct sigaction park{};
+    park.sa_handler = [](int) { for (;;) pause(); };
+    sigfillset(&park.sa_mask);
+    const int park_sig = SIGRTMAX - 1;
+    const bool can_park = std::getenv("STRATA_STOP_PARK") == nullptr || std::getenv("STRATA_STOP_PARK")[0] != '0';
+    if (can_park) (void) sigaction(park_sig, &park, nullptr);
+    std::thread([set, park_sig, can_park] {
         int sig = 0;
         while (sigwait(&set, &sig) != 0) {}
+        const auto t0 = std::chrono::steady_clock::now();
+        // the last resort, started before any thread is parked (a parked thread may hold the allocator's lock a new
+        // thread needs) and never parked itself
+        static std::atomic<pid_t> timer_tid{0};
         std::thread([sig] {
+            timer_tid.store((pid_t) syscall(SYS_gettid));
             std::this_thread::sleep_for(std::chrono::seconds(5));
+            static const char m[] = "strata: stop: the GPUs not drained in 5 s; ending anyway\n";
+            (void) !write(2, m, sizeof m - 1);
             _exit(128 + sig);
         }).detach();
+        while (timer_tid.load() == 0) std::this_thread::yield();
+        int parked = 0;
+        if (can_park) {
+            const pid_t self = (pid_t) syscall(SYS_gettid), pid = getpid();
+            // no allocation once a thread is parked (it may hold the allocator's lock): a fixed list, and the
+            // directory read with getdents64 into a buffer on the stack, not opendir
+            static pid_t done[8192];
+            int n_done = 0;
+            for (int pass = 0; pass < 3; ++pass) {   // again, for a thread started meanwhile
+                const int fd = open("/proc/self/task", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                if (fd < 0) break;
+                alignas(8) char buf[16384];
+                for (long got; (got = syscall(SYS_getdents64, fd, buf, sizeof buf)) > 0;) {
+                    for (long off = 0; off < got;) {
+                        struct D { uint64_t ino; int64_t off; unsigned short reclen; unsigned char type; char name[1]; };
+                        const D* d = reinterpret_cast<const D*>(buf + off);
+                        off += d->reclen;
+                        const pid_t tid = (pid_t) std::atoi(d->name);
+                        if (tid <= 0 || tid == self || tid == timer_tid.load()) continue;
+                        bool seen = false;
+                        for (int i = 0; i < n_done && !seen; ++i) seen = done[i] == tid;
+                        if (seen || n_done == (int) (sizeof done / sizeof done[0])) continue;
+                        if (syscall(SYS_tgkill, pid, tid, park_sig) == 0) { done[n_done++] = tid; ++parked; }
+                    }
+                }
+                close(fd);
+            }
+        }
+        if (parked > 0) {   // a signal is taken when its thread next runs in user space: time for each to arrive
+            const timespec ts{0, 20 * 1000 * 1000};
+            nanosleep(&ts, nullptr);
+        }
         strata::core::Runtime::finish_all();
+        const long ms = (long) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        char m[96];   // not stdio: a parked thread may hold stderr's lock
+        const int n = std::snprintf(m, sizeof m, "strata: stop: %d threads parked, the GPUs drained in %ld ms\n", parked, ms);
+        if (n > 0) (void) !write(2, m, (size_t) std::min(n, (int) sizeof m - 1));
         _exit(128 + sig);
     }).detach();
 #endif
