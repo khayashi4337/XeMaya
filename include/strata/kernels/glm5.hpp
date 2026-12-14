@@ -43,8 +43,12 @@ void glm5_hc_mean(const float* x, float* y, int64_t n_embd, int64_t n_tokens, vo
 /// The sigmoid router (llama.cpp's build_moe_ffn with gating SIGMOID and exp_probs_b): p = sigmoid(logits); the k
 /// experts with the largest p + bias (ties to the lower index), weights p of those, divided by their sum (clamped
 /// below at 2**-14) when `norm`, times `scale`.  logits [T][E], bias [E]; ids, weights [T][k].  k <= 32.
+/// XeMaya (cache-route): resident_bonus, when given, [n_expert] added to each expert's selection score only (the
+/// picks' weights stay their sigmoids): a bonus for the experts in VRAM, which then win close calls (cache-aware
+/// routing, arXiv 2412.00099).  nullptr: the selection as before, bit for bit.
 void glm5_router_sigmoid(const float* logits, const float* bias, int n_tokens, int n_expert, int k, bool norm,
-                         float scale, int32_t* ids, float* weights, void* stream);
+                         float scale, int32_t* ids, float* weights, void* stream,
+                         const float* resident_bonus = nullptr);
 
 /// KDA's per-channel decay (llama.cpp's build_kda_layer with a gate lower bound): g = lb sigmoid(-(f + dt_bias) a),
 /// a = ssm_a (it holds -exp(A_log)) per head.  f, g [T][H][S]; dt_bias [H S]; ssm_a [H].  lb finite and below 0.

@@ -764,6 +764,12 @@ private:
         int64_t slot_sent[6] = {};               ///< experts the plan sent (at most its slots)
         int64_t layer_windows = 0;               ///< (layer, window) pairs counted
     } pregate_;
+    // XeMaya experiment (cache-route, STRATA_ROUTE_VRAM_BONUS): the bonus, and the [MoE layer][expert] table of it for
+    // the experts in VRAM (mapped: written by the host before each window, read by the router)
+    float route_bonus_value_ = 0.0f;
+    float* route_bonus_host_ = nullptr;
+    const float* route_bonus_device_ = nullptr;
+    int64_t route_bonus_entries_ = 0;
     /// Rank the guesses made for one MoE layer, keeping only the experts that are not in VRAM.
     ///   ml     the MoE layer guessed for (0 is the first MoE layer); its guesses were made by layer ml - 1
     ///   input  which input the guesses came from (PregateStats: 0 one layer early, 1 two layers early, ...)

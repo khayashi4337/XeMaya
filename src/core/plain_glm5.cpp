@@ -427,6 +427,24 @@ bool PlainModel::load_glm5(std::string& err) {
         std::fprintf(stderr, "strata plain: guessing each MoE layer's experts one layer early%s\n",
                      pregate_counting ? " (STRATA_PREGATE_STATS: counted)" : "");
     }
+    // XeMaya experiment (cache-route): STRATA_ROUTE_VRAM_BONUS=<b> adds b to the selection score of each expert in
+    // VRAM (cache-aware routing, arXiv 2412.00099), so close calls go to the GPU's experts and fewer go to the CPU.
+    // The table is mapped host memory the router reads; the host writes it from res_ before each window.
+    if (const char* bonus_setting = std::getenv("STRATA_ROUTE_VRAM_BONUS")) {
+        route_bonus_value_ = std::strtof(bonus_setting, nullptr);
+        if (route_bonus_value_ != 0.0f) {
+            route_bonus_entries_ = (std::max<int64_t>(0, s.n_layer - s.n_dense_lead) + 1) * E;   // + the MTP layer
+            float* bonus_device = nullptr;
+            if (!mapped((uint64_t) route_bonus_entries_ * 4, (void**) &route_bonus_host_, (void**) &bonus_device)) {
+                err = "plain model: no memory for STRATA_ROUTE_VRAM_BONUS";
+                return false;
+            }
+            route_bonus_device_ = bonus_device;
+            std::fill(route_bonus_host_, route_bonus_host_ + route_bonus_entries_, 0.0f);
+            std::fprintf(stderr, "strata plain: STRATA_ROUTE_VRAM_BONUS: %g added to the selection score of the experts "
+                                 "in VRAM\n", (double) route_bonus_value_);
+        }
+    }
     if (!strata::gpu::stream_sync(cs_)) { err = "plain model: the uploads failed"; return false; }
     setup_int2();   // before the expert tier takes what VRAM is left
     if (!open_experts(err)) return false;
@@ -679,7 +697,11 @@ bool PlainModel::record_moe(const GBlock& b, int64_t ml, int T, uint32_t& ring, 
     const int64_t N = s.n_embd, E = s.n_expert, K = s.n_expert_used;
     k::f32_gemv_fp32_mmvf_multi(hn_, N, b.router, rlog_, E, N, E, T, cs);
     const float scale = s.expert_weights_scale > 0 ? (float) s.expert_weights_scale : 1.0f;
-    k::glm5_router_sigmoid(rlog_, b.router_b, T, (int) E, (int) K, s.expert_weights_norm, scale, ids_, w_, cs);
+    const float* resident_bonus = route_bonus_device_ != nullptr && ml >= 0 && (ml + 1) * E <= route_bonus_entries_
+                                      ? route_bonus_device_ + (size_t) ml * E
+                                      : nullptr;   // XeMaya experiment (cache-route)
+    k::glm5_router_sigmoid(rlog_, b.router_b, T, (int) E, (int) K, s.expert_weights_norm, scale, ids_, w_, cs,
+                           resident_bonus);
     if (pregate_.enabled && ml >= 0 && ml < pregate_.moe_layers) {
         // XeMaya experiment (expert-pregate): this layer's actual experts (the same selection again, into the mapped
         // buffer), and the guesses for the next MoE layer: its router and selection bias on this layer's FFN input

@@ -3341,6 +3341,9 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
     dprof_on_ = decode_profile && direct_ && (ds_ || q4_);
     if (!(dprof_on_ || record(T, false, err)) || !settle_window(err) || !stage(tokens, T, pos, err, first())) return false;
     if (hand_in != nullptr) std::memcpy(h_in_, hand_in, (size_t) T * (size_t) hand_w_ * 4);
+    if (route_bonus_host_ != nullptr)   // XeMaya experiment (cache-route): the experts in VRAM as the window starts
+        for (int64_t i = 0; i < route_bonus_entries_ && i < (int64_t) res_.size(); ++i)
+            route_bonus_host_[i] = res_[(size_t) i] >= 0 ? route_bonus_value_ : 0.0f;
     pcie_probe_before();
     const double pool0 = disp_.ms_plan + disp_.ms_actq + disp_.ms_jobs + disp_.ms_run;
     const double dt0[4] = {disp_.ms_plan, disp_.ms_actq, disp_.ms_jobs, disp_.ms_run};   // STRATA_GLM_DECODE_TIMING
